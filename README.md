@@ -21,13 +21,17 @@ Notas is a local-first Markdown notes desktop app for Linux and Windows. A vault
 
 ## Get started
 
-Requirements: Rust 1.100 or newer on a Linux desktop with Wayland or X11, or on Windows 10/11 with the Visual Studio C++ Build Tools and a Windows SDK installed.
+Prebuilt release archives are attached to [GitHub Releases](https://github.com/atp-gh/notas/releases): download `notas-<version>-linux-x64.tar.gz` or `notas-<version>-windows-x64.zip`, extract it, and run `notas` or `notas.exe`. Each archive contains the binary, `README.md`, and `LICENSE`.
+
+To build from source, you need Rust 1.100 or newer on a Linux desktop with Wayland or X11, or on Windows 10/11 with the Visual Studio C++ Build Tools and a Windows SDK installed.
 
 ```bash
 cargo build --release -p notas-app
 ./target/release/notas        # Linux
 .\target\release\notas.exe    # Windows
 ```
+
+Pushing a `v*` tag that matches the `notas-app` version in `Cargo.toml` (for example `v0.1.0`) runs the Build workflow, which creates the same two archives on Linux and Windows and publishes them to a GitHub Release. Running the workflow manually builds and uploads the archives as Actions artifacts without creating a release.
 
 On first launch, choose a folder to use as your vault, then:
 

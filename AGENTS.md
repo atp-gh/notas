@@ -36,7 +36,7 @@ Notas is a local-first Markdown notes desktop application for Linux and Windows,
 
 ## Setup and commands
 
-The workspace requires Rust 1.100 or newer (`rust-version` in `Cargo.toml`). On Windows use the `x86_64-pc-windows-msvc` toolchain with the Visual Studio C++ Build Tools and a Windows SDK installed; `rusqlite`, `aws-lc-sys`, and GPUI need them. On pushes to `main` and pull requests targeting `main`, `.github/workflows/quality.yml` runs formatting, clippy, and the workspace test suite headlessly in that order; there is no packaging step.
+The workspace requires Rust 1.100 or newer (`rust-version` in `Cargo.toml`). On Windows use the `x86_64-pc-windows-msvc` toolchain with the Visual Studio C++ Build Tools and a Windows SDK installed; `rusqlite`, `aws-lc-sys`, and GPUI need them. On pushes to `main` and pull requests targeting `main`, `.github/workflows/quality.yml` runs formatting, clippy, and the workspace test suite headlessly in that order. Pushing a `v*` tag runs `.github/workflows/build.yml`, which builds `notas-app` in release mode for Linux and Windows, packages `notas-<version>-linux-x64.tar.gz` and `notas-<version>-windows-x64.zip` (binary, `README.md`, `LICENSE`), and publishes both to a GitHub Release; manual `workflow_dispatch` only uploads the archives as Actions artifacts.
 
 - Check all targets: `cargo check --workspace --all-targets`
 - Format (modifies source files): `cargo fmt --all`

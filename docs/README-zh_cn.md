@@ -21,13 +21,17 @@ Notas 是一款本地优先的 Linux 与 Windows Markdown 笔记桌面应用。�
 
 ## 快速开始
 
-系统要求：Linux 桌面环境（Wayland 或 X11）或 Windows 10/11，Rust 1.100 或更高版本；Windows 上还需安装 Visual Studio C++ 生成工具和 Windows SDK。
+预编译版本发布在 [GitHub Releases](https://github.com/atp-gh/notas/releases)：下载 `notas-<version>-linux-x64.tar.gz` 或 `notas-<version>-windows-x64.zip`，解压后运行 `notas` 或 `notas.exe`。压缩包内包含可执行文件、`README.md` 和 `LICENSE`。
+
+从源码构建需要 Rust 1.100 或更高版本，以及 Linux 桌面环境（Wayland 或 X11）或 Windows 10/11（需安装 Visual Studio C++ 生成工具和 Windows SDK）。
 
 ```bash
 cargo build --release -p notas-app
 ./target/release/notas        # Linux
 .\target\release\notas.exe    # Windows
 ```
+
+推送与 `Cargo.toml` 中 `notas-app` 版本一致的 `v*` tag（例如 `v0.1.0`）会触发 Build 工作流，分别在 Linux 和 Windows 上生成上述两个压缩包并发布到 GitHub Release；手动运行该工作流只会上传 Actions artifact，不会创建 Release。
 
 首次启动时，选择一个文件夹作为仓库，然后：
 
