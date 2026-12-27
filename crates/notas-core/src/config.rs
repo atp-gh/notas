@@ -137,7 +137,7 @@ impl S3Config {
 
 /// Application configuration stored in the platform's configuration directory:
 /// `$XDG_CONFIG_HOME/notas/config.toml` on Linux and `%APPDATA%\notas\config.toml` on Windows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub vault: Option<PathBuf>,
@@ -145,20 +145,7 @@ pub struct Config {
     pub language: Language,
     pub s3: S3Config,
     /// Whether configured S3 sync is turned on.
-    #[serde(default = "default_true")]
     pub sync_enabled: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            vault: None,
-            theme: ThemePreference::default(),
-            language: Language::default(),
-            s3: S3Config::default(),
-            sync_enabled: true,
-        }
-    }
 }
 
 impl Config {
@@ -166,10 +153,6 @@ impl Config {
     pub fn sync_active(&self) -> bool {
         self.sync_enabled && self.s3.is_configured()
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Error)]
@@ -411,7 +394,7 @@ mod tests {
         assert_eq!(config.s3.prefix, "notas");
         assert!(!config.s3.encryption_required);
         assert_eq!(config.vault, None);
-        assert!(config.sync_enabled);
+        assert!(!config.sync_enabled);
 
         let mut updated = config.clone();
         updated.vault = Some(PathBuf::from("/tmp/Notes"));
@@ -479,14 +462,14 @@ mod tests {
     }
 
     #[test]
-    fn sync_enabled_defaults_on_for_legacy_configs() {
-        let legacy: Config = toml::from_str("[s3]\nbucket = \"notes\"\n").unwrap();
-        assert!(legacy.sync_enabled);
-        assert!(!legacy.sync_active());
-        let mut legacy_s3 = legacy.clone();
-        legacy_s3.s3.access_key_id = "key".into();
-        legacy_s3.s3.secret_access_key = "secret".into();
-        assert!(legacy_s3.sync_active());
+    fn sync_enabled_defaults_off_when_the_field_is_missing() {
+        let missing: Config = toml::from_str("[s3]\nbucket = \"notes\"\n").unwrap();
+        assert!(!missing.sync_enabled);
+        assert!(!missing.sync_active());
+        let mut configured = missing;
+        configured.s3.access_key_id = "key".into();
+        configured.s3.secret_access_key = "secret".into();
+        assert!(!configured.sync_active());
     }
 
     #[test]

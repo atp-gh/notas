@@ -761,6 +761,7 @@ async fn encrypted_local_state_persists_requirement_before_configuration(cx: &mu
         &Config {
             vault: Some(vault.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -1030,6 +1031,7 @@ async fn status_bar_sync_switch_pauses_and_resumes_configured_sync(cx: &mut Test
         &Config {
             vault: Some(vault.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -1114,6 +1116,7 @@ async fn settings_sync_switch_persists_through_save(cx: &mut TestAppContext) {
         &Config {
             vault: Some(vault),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -1210,12 +1213,38 @@ async fn status_bar_sync_switch_is_disabled_without_s3_configuration(cx: &mut Te
     flush(cx);
 
     app_read(cx, &app, |state| {
-        assert!(state.config.sync_enabled);
+        assert!(!state.config.sync_enabled);
         assert!(!state.config.sync_active());
         assert_eq!(state.sync_status, SyncStatus::Disabled);
     });
-    assert!(config::load_config(&paths).unwrap().sync_enabled);
+    assert!(!config::load_config(&paths).unwrap().sync_enabled);
     assert!(drain_sync_commands(cx, &app).is_empty());
+}
+
+#[gpui_kit::test]
+async fn fresh_launch_defaults_sync_off(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = paths_for(&temp);
+    let (handle, app) = launch(cx, paths.clone()).await;
+    drain_sync_commands(cx, &app);
+
+    app_read(cx, &app, |state| {
+        assert!(!state.config.sync_enabled);
+        assert!(!state.config.sync_active());
+        assert_eq!(state.sync_status, SyncStatus::Disabled);
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("onboarding-s3", cx);
+    })
+    .unwrap();
+    flush(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-sync-enabled").checked(), Some(false));
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2687,6 +2716,7 @@ async fn deletion_dialog_cancels_reopens_and_submits_exact_plans(cx: &mut TestAp
         &paths,
         &Config {
             vault: Some(vault),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -2805,6 +2835,7 @@ async fn stale_deletion_dialog_cannot_submit_and_invalidation_closes(cx: &mut Te
         &paths,
         &Config {
             vault: Some(vault),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -2871,6 +2902,7 @@ async fn restore_adopts_context_when_startup_vault_is_missing(cx: &mut TestAppCo
         &Config {
             vault: Some(vault.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -2979,6 +3011,7 @@ async fn restore_failure_preserves_form_input_and_config(cx: &mut TestAppContext
         &Config {
             vault: Some(vault.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -3053,6 +3086,7 @@ async fn encryption_unlock_lock_clears_secrets_and_retries_errors(cx: &mut TestA
         &Config {
             vault: Some(vault),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -3178,6 +3212,7 @@ async fn encryption_migration_requires_saved_confirmation_and_caches_qr(cx: &mut
         &Config {
             vault: Some(vault.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -3416,6 +3451,7 @@ async fn encryption_switch_sets_up_cancels_and_stays_on_once_encrypted(cx: &mut 
         &Config {
             vault: Some(vault.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -3550,6 +3586,7 @@ async fn encryption_existing_device_pairing_needs_sas_confirmation(cx: &mut Test
         &Config {
             vault: Some(vault),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -3630,6 +3667,7 @@ async fn encryption_new_device_pairing_adopts_context_after_sas(cx: &mut TestApp
         &Config {
             vault: Some(vault.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -3793,6 +3831,7 @@ async fn encryption_backup_acknowledgement_persists_without_remote_delete(cx: &m
         &Config {
             vault: Some(vault.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -3857,6 +3896,7 @@ async fn encryption_reconfigure_invalidates_old_completions_and_syncs_acknowledg
         &Config {
             vault: Some(vault_a.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -3998,6 +4038,7 @@ async fn encryption_committed_recovery_retry_survives_close_without_rotating_aga
         &Config {
             vault: Some(vault),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
@@ -4113,6 +4154,7 @@ async fn encryption_migration_uses_unsaved_form_context_for_prepare_and_completi
         &Config {
             vault: Some(vault_a.clone()),
             s3: test_s3(),
+            sync_enabled: true,
             ..Default::default()
         },
     )
