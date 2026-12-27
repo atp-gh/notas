@@ -50,7 +50,7 @@ On first launch, choose a folder to use as your vault, then:
 
 ## Sync with S3-compatible storage
 
-Open **Settings** (`Ctrl+,`) and fill in **S3 sync**: endpoint (leave empty for AWS S3), region, bucket, prefix, access key ID, and secret access key. **Test connection** checks the credentials before you enable sync. Enable **Use path-style requests** for providers that require it; **Allow HTTP** is intended only for local test setups.
+Open **Settings** (`Ctrl+,`) and fill in the **Sync** page: endpoint (leave empty for AWS S3), region, bucket, prefix, access key ID, and secret access key. **Test connection** checks the credentials before you enable sync. Enable **Use path-style requests** for providers that require it; **Allow HTTP** is intended only for local test setups.
 
 Notas syncs Markdown notes, binary attachments under `_assets/`, and deletions (as tombstones):
 
@@ -58,14 +58,14 @@ Notas syncs Markdown notes, binary attachments under `_assets/`, and deletions (
 - When both sides changed the same note, Notas keeps both by writing a conflict copy locally.
 - In plaintext mode, immutable objects are addressed by BLAKE3 hash; encrypted mode stores randomized ciphertext objects instead.
 - Deletion plans are bound to a fingerprint of the exact plan and require confirmation; deleting the whole vault has its own warning.
-- **Restore from remote…** downloads the current remote notes into a missing or empty vault folder without modifying the remote manifest.
+- **Settings** → **Encryption & recovery** → **Restore…** downloads the current remote notes into a missing or empty vault folder without modifying the remote manifest.
 - Turning sync off keeps the S3 configuration and pauses automatic and manual sync.
 
 Credentials are stored in plain text in the configuration file shown under [Where data lives](#where-data-lives), readable only by your user. Use a dedicated access key scoped to the bucket and prefix you sync.
 
 ### End-to-end encryption (optional)
 
-Open **Settings** → **Encryption…** to unlock, pair, or enable encrypted sync. Encrypted vaults store an authenticated manifest that hides paths and metadata, randomized ciphertext objects, and immutable keyset envelopes. Payloads use XChaCha20-Poly1305; device envelopes use X25519 with HKDF-SHA256.
+Open **Settings** → **Encryption & recovery** → **Manage…** to unlock, pair, or enable encrypted sync. Encrypted vaults store an authenticated manifest that hides paths and metadata, randomized ciphertext objects, and immutable keyset envelopes. Payloads use XChaCha20-Poly1305; device envelopes use X25519 with HKDF-SHA256.
 
 - **Pairing:** publish a pairing request on the new device, approve it on an authorized device, and compare the six words shown on both screens. The request expires after ten minutes.
 - **Recovery:** save the 24-word phrase (or its QR code) shown during setup. It is required to reset access or revoke a device, and replacing it rotates the keyset.

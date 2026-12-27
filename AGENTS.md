@@ -20,7 +20,7 @@ Notas is a local-first Markdown notes desktop application for Linux and Windows,
   - `src/model.rs`: UI state and persisted per-vault preferences.
   - `src/actions.rs`: keybindings.
   - `src/i18n.rs`, `locales/`: localized UI lookup and en-US/zh-CN TOML resources.
-  - `src/app_assets.rs`: bundled component and selected Markdown icon assets.
+  - `src/app_assets.rs`: bundled component and selected app icon assets.
   - `src/markdown.rs`: pure Markdown formatting edits for the editor.
   - `src/image.rs`: image paste, import, and Markdown insertion workflows.
   - `src/search.rs`: unified title/full-text search scopes and result palette rows.

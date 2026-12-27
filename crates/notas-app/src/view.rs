@@ -38,6 +38,7 @@ use crate::mermaid::MermaidPlugin;
 use crate::mermaid_engine::Appearance;
 use crate::model::{SaveState, SyncReportSection, SyncStatus, ViewMode};
 use crate::search::{MarkedText, SearchRow, SearchScope};
+use crate::settings::SettingsPage;
 use notas_core::sync::{DeletionDirection, DeletionResolution, SyncReport};
 
 struct MarkdownTool {
@@ -432,7 +433,7 @@ impl NotasApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_settings(window, cx);
+        self.open_settings(SettingsPage::General, window, cx);
     }
 
     fn on_rename_note(
@@ -535,7 +536,7 @@ impl NotasApp {
                                     .outline()
                                     .on_click(move |_, window, cx| {
                                         let _ = settings_app.update(cx, |app, cx| {
-                                            app.open_settings(window, cx);
+                                            app.open_settings(SettingsPage::Sync, window, cx);
                                         });
                                     }),
                             )
@@ -1021,7 +1022,7 @@ impl NotasApp {
                     .tooltip(t("toolbar.settings_tooltip"))
                     .on_click(move |_, window, cx| {
                         let _ = settings_app.update(cx, |app, cx| {
-                            app.open_settings(window, cx);
+                            app.open_settings(SettingsPage::General, window, cx);
                         });
                     }),
             )

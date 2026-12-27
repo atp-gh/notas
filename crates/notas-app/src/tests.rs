@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Entity, ExternalPaths,
-    Image, ImageFormat, InputEvent, MouseButton, ScrollDelta, ScrollEvent, TestAppContext,
-    WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, ElementId, Entity,
+    ExternalPaths, Image, ImageFormat, InputEvent, MouseButton, ScrollDelta, ScrollEvent,
+    TestAppContext, WindowBounds, WindowOptions, point, px, size,
 };
 use notas_core::config::{self, AppPaths, Config, Language, S3Config, ThemePreference};
 use notas_core::index::Index;
@@ -28,6 +28,7 @@ use crate::mermaid::MermaidState;
 use crate::mermaid_engine::DiagramErrorKind;
 use crate::model::{SaveState, SyncStatus, ViewMode, load_ui_state};
 use crate::search::SearchScope;
+use crate::settings::SettingsPage;
 use crate::sync_worker::{
     DeviceSnapshot, KeystoreStatus, PairingRole, SecurityCommand, SecurityEvent, SecurityOperation,
     SecurityProtocol, SecurityRequest, SecuritySnapshot, SyncCommand, SyncContext, SyncEvent,
@@ -178,8 +179,20 @@ fn inject_security_event(
     .unwrap();
 }
 
+/// Navigation rows are identified by their own id under the sidebar's only menu.
+fn settings_nav_id(page: SettingsPage) -> ElementId {
+    ElementId::NamedChild(Arc::new(page.nav_id().into()), "0".into())
+}
+
+fn show_settings_page(page: SettingsPage, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    window.render_frame(cx);
+    window.click(settings_nav_id(page), cx);
+    window.render_frame(cx);
+}
+
 fn open_encryption_from_settings(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     window.click("open-settings", cx);
+    show_settings_page(SettingsPage::Security, window, cx);
     window.click("settings-encryption", cx);
     assert!(window.try_find("encryption-close").is_some());
 }
@@ -650,7 +663,7 @@ async fn settings_language_dropdown_switches_between_english_and_chinese(cx: &mu
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("onboarding-s3", cx);
-        window.render_frame(cx);
+        show_settings_page(SettingsPage::General, window, cx);
         window.click("settings-language", cx);
         window.press("down", cx);
         window.press("enter", cx);
@@ -673,7 +686,7 @@ async fn settings_language_dropdown_switches_between_english_and_chinese(cx: &mu
         window.render_frame(cx);
         assert_eq!(window.find("onboarding-open").label(), Some("打开仓库"));
         window.click("onboarding-s3", cx);
-        window.render_frame(cx);
+        show_settings_page(SettingsPage::General, window, cx);
         window.click("settings-language", cx);
         window.press("up", cx);
         window.press("enter", cx);
@@ -697,6 +710,53 @@ async fn settings_language_dropdown_switches_between_english_and_chinese(cx: &mu
         assert_eq!(window.find("onboarding-open").label(), Some("Open vault"));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+async fn settings_pages_keep_edits_and_reveal_the_field_that_blocks_saving(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = paths_for(&temp);
+    let missing = temp.path().join("missing");
+    let (handle, app) = launch(cx, paths).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("onboarding-s3", cx);
+        window.render_frame(cx);
+        // The onboarding entry is about S3, so it opens on the Sync page.
+        assert!(window.try_find("settings-vault-input").is_none());
+        window.click("settings-bucket-input", cx);
+        window.input("typed-bucket", cx);
+
+        show_settings_page(SettingsPage::General, window, cx);
+        assert!(window.try_find("settings-bucket-input").is_none());
+        window.click("settings-vault-input", cx);
+        window.press("secondary-a", cx);
+        window.input(&missing.display().to_string(), cx);
+
+        show_settings_page(SettingsPage::Sync, window, cx);
+        assert_eq!(
+            window.find("settings-bucket-input").value(),
+            Some("typed-bucket")
+        );
+        let save = window.find("settings-save").bounds();
+        show_settings_page(SettingsPage::Security, window, cx);
+        assert_eq!(window.find("settings-save").bounds(), save);
+
+        window.click("settings-save", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-vault-input").is_some());
+
+        // Restoring needs the S3 fields that are still empty.
+        show_settings_page(SettingsPage::Security, window, cx);
+        window.click("settings-restore", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-access-key-input").is_some());
+    })
+    .unwrap();
+    assert!(drain_sync_commands(cx, &app).is_empty());
 }
 
 #[gpui_kit::test]
@@ -733,16 +793,9 @@ async fn settings_dialog_preserves_encryption_requirement_when_saving_s3_credent
     });
 
     cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
+        show_settings_page(SettingsPage::Sync, window, cx);
         window.click("settings-endpoint-input", cx);
         window.input("http://127.0.0.1:9000", cx);
-        // Scroll the form down to the lower S3 fields.
-        window.scroll(
-            "settings-endpoint-input",
-            ScrollDelta::Pixels(point(px(0.), px(-500.))),
-            cx,
-        );
-        window.render_frame(cx);
         window.click("settings-bucket-input", cx);
         window.input("notes-bucket", cx);
         window.click("settings-access-key-input", cx);
@@ -892,7 +945,7 @@ async fn settings_sync_switch_persists_through_save(cx: &mut TestAppContext) {
     .unwrap();
     flush(cx);
     cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
+        show_settings_page(SettingsPage::Sync, window, cx);
         assert!(window.try_find("settings-sync-enabled").is_some());
         window.click("settings-sync-enabled", cx);
         window.render_frame(cx);
@@ -919,7 +972,7 @@ async fn settings_sync_switch_persists_through_save(cx: &mut TestAppContext) {
     .unwrap();
     flush(cx);
     cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
+        show_settings_page(SettingsPage::Sync, window, cx);
         assert_eq!(window.find("settings-sync-enabled").checked(), Some(false));
         window.click("settings-sync-enabled", cx);
         window.render_frame(cx);
@@ -2648,6 +2701,7 @@ async fn restore_adopts_context_when_startup_vault_is_missing(cx: &mut TestAppCo
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("onboarding-s3", cx);
+        show_settings_page(SettingsPage::Security, window, cx);
         window.click("settings-restore", cx);
         window.click("settings-restore", cx);
     })
@@ -2757,6 +2811,7 @@ async fn restore_failure_preserves_form_input_and_config(cx: &mut TestAppContext
                 state.set_value("edited-bucket", window, cx);
             });
         });
+        show_settings_page(SettingsPage::Security, window, cx);
         window.click("settings-restore", cx);
     })
     .unwrap();
@@ -3770,14 +3825,11 @@ async fn encryption_migration_uses_unsaved_form_context_for_prepare_and_completi
         window.click("settings-vault-input", cx);
         window.press("secondary-a", cx);
         window.input(&vault_b.display().to_string(), cx);
-        window.scroll(
-            "settings-vault-input",
-            ScrollDelta::Pixels(point(px(0.), px(-500.))),
-            cx,
-        );
+        show_settings_page(SettingsPage::Sync, window, cx);
         window.click("settings-prefix-input", cx);
         window.press("secondary-a", cx);
         window.input("b-source", cx);
+        show_settings_page(SettingsPage::Security, window, cx);
         window.click("settings-encryption", cx);
         window.click("encryption-prepare-migration", cx);
         window.click("encryption-target-prefix", cx);

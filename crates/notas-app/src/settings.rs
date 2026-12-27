@@ -1,22 +1,74 @@
-//! Settings form shown inside the settings dialog: General (vault, theme) and S3 sync fields.
+//! Settings form shown inside the settings dialog: page navigation beside the General, Sync, and
+//! Encryption & recovery pages.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputContentType, InputState};
 use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{SearchableVec, Select, SelectState};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, IndexPath, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IndexPath, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, WeakEntity, Window, div, rems,
 };
 
 use notas_core::config::{Config, Language, S3Config, ThemePreference};
 
+use crate::app::NotasApp;
 use crate::i18n::t;
+
+/// One destination in the settings navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsPage {
+    General,
+    Sync,
+    Security,
+}
+
+impl SettingsPage {
+    const ALL: [Self; 3] = [Self::General, Self::Sync, Self::Security];
+
+    pub(crate) fn nav_id(self) -> &'static str {
+        match self {
+            Self::General => "settings-nav-general",
+            Self::Sync => "settings-nav-sync",
+            Self::Security => "settings-nav-security",
+        }
+    }
+
+    fn content_id(self) -> &'static str {
+        match self {
+            Self::General => "settings-page-general",
+            Self::Sync => "settings-page-sync",
+            Self::Security => "settings-page-security",
+        }
+    }
+
+    fn title(self) -> SharedString {
+        t(match self {
+            Self::General => "settings.general",
+            Self::Sync => "settings.sync",
+            Self::Security => "settings.security",
+        })
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Settings2,
+            Self::Sync => IconName::RefreshCw,
+            Self::Security => IconName::ShieldCheck,
+        }
+    }
+}
 
 /// Values read from the settings form when saving or testing the connection.
 pub(crate) struct SettingsValues {
@@ -43,6 +95,8 @@ impl SearchableListItem for LanguageOption {
 }
 
 pub(crate) struct SettingsForm {
+    app: WeakEntity<NotasApp>,
+    pub(crate) page: SettingsPage,
     pub(crate) vault: Entity<InputState>,
     pub(crate) endpoint: Entity<InputState>,
     pub(crate) region: Entity<InputState>,
@@ -60,7 +114,13 @@ pub(crate) struct SettingsForm {
 }
 
 impl SettingsForm {
-    pub(crate) fn new(config: &Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        app: WeakEntity<NotasApp>,
+        page: SettingsPage,
+        config: &Config,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let vault = cx.new(|cx| {
             let value = config
                 .vault
@@ -104,6 +164,8 @@ impl SettingsForm {
             SelectState::new(SearchableVec::new(options), selected_index, window, cx)
         });
         Self {
+            app,
+            page,
             vault,
             endpoint,
             region,
@@ -154,6 +216,13 @@ impl SettingsForm {
         }
     }
 
+    pub(crate) fn show_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_testing(&mut self, testing: bool, cx: &mut Context<Self>) {
         if self.testing != testing {
             self.testing = testing;
@@ -185,182 +254,313 @@ impl SettingsForm {
     }
 }
 
-impl Render for SettingsForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        div()
-            .v_flex()
+impl SettingsForm {
+    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let form = cx.entity();
+        Sidebar::new("settings-nav")
+            .collapsible(false)
+            .w(rems(13.5))
+            .child(
+                SidebarMenu::new().children(SettingsPage::ALL.into_iter().map(|page| {
+                    let form = form.clone();
+                    SidebarMenuItem::new(page.title())
+                        .id(page.nav_id())
+                        .icon(page.icon())
+                        .active(self.page == page)
+                        .on_click(move |_, _, cx| {
+                            form.update(cx, |form, cx| form.show_page(page, cx));
+                        })
+                })),
+            )
+    }
+
+    fn render_general(&self, cx: &mut Context<Self>) -> AnyElement {
+        Form::new()
+            .gap_y_4()
+            .child(
+                Field::new().label(t("settings.vault")).child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.vault)
+                                    .id("settings-vault-input")
+                                    .aria_label(t("settings.vault")),
+                            ),
+                        )
+                        .child(
+                            Button::new("settings-vault-browse")
+                                .label(t("onboarding.browse"))
+                                .outline()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_vault(window, cx);
+                                })),
+                        ),
+                ),
+            )
+            .child(
+                Field::new().label(t("settings.language")).child(
+                    div().w(rems(16.)).child(
+                        Select::new(&self.language)
+                            .id("settings-language")
+                            .accessibility_label(t("settings.language")),
+                    ),
+                ),
+            )
+            .child(
+                Field::new().label(t("settings.theme")).child(
+                    RadioGroup::horizontal("settings-theme")
+                        .pt_1()
+                        .gap_6()
+                        .child(
+                            Radio::new("settings-theme-system").label(t("settings.theme_system")),
+                        )
+                        .child(Radio::new("settings-theme-light").label(t("settings.theme_light")))
+                        .child(Radio::new("settings-theme-dark").label(t("settings.theme_dark")))
+                        .selected_index(Some(self.theme_index))
+                        .on_change(cx.listener(|this, index, _, cx| {
+                            this.theme_index = *index;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_sync(&self, restoring: bool, cx: &mut Context<Self>) -> AnyElement {
+        let test_app = self.app.clone();
+        let test_form = cx.entity();
+        let sync_app = self.app.clone();
+        v_flex()
             .w_full()
             .gap_4()
+            .child(setting_row(
+                t("settings.sync_enabled"),
+                t("settings.sync_enabled_note"),
+                Switch::new("settings-sync-enabled")
+                    .checked(self.sync_enabled)
+                    .accessibility_label(t("settings.sync_enabled"))
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.sync_enabled = *checked;
+                        cx.notify();
+                    })),
+                cx,
+            ))
+            .child(Separator::horizontal())
             .child(
-                div()
-                    .v_flex()
-                    .gap_2()
+                Form::new()
+                    .columns(2)
+                    .gap_x_4()
+                    .gap_y_3()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t("settings.general")),
+                        Field::new()
+                            .label(t("settings.endpoint"))
+                            .col_span(2)
+                            .child(
+                                Input::new(&self.endpoint)
+                                    .id("settings-endpoint-input")
+                                    .aria_label(t("settings.endpoint")),
+                            ),
                     )
                     .child(
-                        Form::new()
-                            .child(
-                                Field::new().label(t("settings.vault")).child(
-                                    div()
-                                        .h_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .child(
-                                            div().flex_1().min_w_0().child(
-                                                Input::new(&self.vault)
-                                                    .id("settings-vault-input")
-                                                    .aria_label(t("settings.vault")),
-                                            ),
-                                        )
-                                        .child(
-                                            Button::new("settings-vault-browse")
-                                                .label(t("onboarding.browse"))
-                                                .outline()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.browse_vault(window, cx);
-                                                })),
-                                        ),
-                                ),
-                            )
-                            .child(
-                                Field::new().label(t("settings.language")).child(
-                                    Select::new(&self.language)
-                                        .id("settings-language")
-                                        .accessibility_label(t("settings.language")),
-                                ),
-                            )
-                            .child(
-                                Field::new().label(t("settings.theme")).child(
-                                    RadioGroup::new("settings-theme")
-                                        .child(
-                                            Radio::new("settings-theme-system")
-                                                .label(t("settings.theme_system")),
-                                        )
-                                        .child(
-                                            Radio::new("settings-theme-light")
-                                                .label(t("settings.theme_light")),
-                                        )
-                                        .child(
-                                            Radio::new("settings-theme-dark")
-                                                .label(t("settings.theme_dark")),
-                                        )
-                                        .selected_index(Some(self.theme_index))
-                                        .on_change(cx.listener(|this, index, _, cx| {
-                                            this.theme_index = *index;
-                                            cx.notify();
-                                        })),
-                                ),
-                            ),
+                        Field::new().label(t("settings.region")).child(
+                            Input::new(&self.region)
+                                .id("settings-region-input")
+                                .aria_label(t("settings.region")),
+                        ),
+                    )
+                    .child(
+                        Field::new().label(t("settings.bucket")).child(
+                            Input::new(&self.bucket)
+                                .id("settings-bucket-input")
+                                .aria_label(t("settings.bucket")),
+                        ),
+                    )
+                    .child(
+                        Field::new().label(t("settings.prefix")).col_span(2).child(
+                            Input::new(&self.prefix)
+                                .id("settings-prefix-input")
+                                .aria_label(t("settings.prefix")),
+                        ),
+                    )
+                    .child(
+                        Field::new().label(t("settings.access_key_id")).child(
+                            Input::new(&self.access_key_id)
+                                .id("settings-access-key-input")
+                                .aria_label(t("settings.access_key_id")),
+                        ),
+                    )
+                    .child(
+                        Field::new().label(t("settings.secret_access_key")).child(
+                            Input::new(&self.secret_access_key)
+                                .id("settings-secret-key-input")
+                                .content_type(InputContentType::Password)
+                                .mask_toggle()
+                                .aria_label(t("settings.secret_access_key")),
+                        ),
+                    )
+                    .child(
+                        Field::new().label_indent(false).col_span(2).child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("settings.credentials_note")),
+                        ),
+                    )
+                    .child(
+                        Field::new().label_indent(false).child(
+                            Checkbox::new("settings-path-style")
+                                .label(t("settings.path_style"))
+                                .checked(self.path_style)
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    this.path_style = *checked;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(
+                        Field::new().label_indent(false).child(
+                            Checkbox::new("settings-allow-http")
+                                .label(t("settings.allow_http"))
+                                .checked(self.allow_http)
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    this.allow_http = *checked;
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
-            .child(div().h(px(1.)).w_full().bg(cx.theme().border))
             .child(
-                div()
-                    .v_flex()
+                h_flex()
                     .gap_2()
                     .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t("settings.s3")),
-                            )
-                            .child(
-                                Switch::new("settings-sync-enabled")
-                                    .checked(self.sync_enabled)
-                                    .label(t("settings.sync_enabled"))
-                                    .tooltip(t("settings.sync_enabled_note"))
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.sync_enabled = *checked;
-                                        cx.notify();
-                                    })),
-                            ),
+                        Button::new("settings-test")
+                            .label(t(if self.testing {
+                                "settings.testing"
+                            } else {
+                                "settings.test_connection"
+                            }))
+                            .outline()
+                            .loading(self.testing)
+                            .disabled(restoring || self.testing)
+                            .on_click(move |_, window, cx| {
+                                let form = test_form.clone();
+                                let _ = test_app.update(cx, |app, cx| {
+                                    app.test_connection(form, window, cx);
+                                });
+                            }),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(t("settings.credentials_note")),
-                    )
-                    .child(
-                        Form::new()
-                            .child(
-                                Field::new().label(t("settings.endpoint")).child(
-                                    Input::new(&self.endpoint)
-                                        .id("settings-endpoint-input")
-                                        .aria_label(t("settings.endpoint")),
-                                ),
-                            )
-                            .child(
-                                Field::new().label(t("settings.region")).child(
-                                    Input::new(&self.region)
-                                        .id("settings-region-input")
-                                        .aria_label(t("settings.region")),
-                                ),
-                            )
-                            .child(
-                                Field::new().label(t("settings.bucket")).child(
-                                    Input::new(&self.bucket)
-                                        .id("settings-bucket-input")
-                                        .aria_label(t("settings.bucket")),
-                                ),
-                            )
-                            .child(
-                                Field::new().label(t("settings.prefix")).child(
-                                    Input::new(&self.prefix)
-                                        .id("settings-prefix-input")
-                                        .aria_label(t("settings.prefix")),
-                                ),
-                            )
-                            .child(
-                                Field::new().label(t("settings.access_key_id")).child(
-                                    Input::new(&self.access_key_id)
-                                        .id("settings-access-key-input")
-                                        .aria_label(t("settings.access_key_id")),
-                                ),
-                            )
-                            .child(
-                                Field::new().label(t("settings.secret_access_key")).child(
-                                    Input::new(&self.secret_access_key)
-                                        .id("settings-secret-key-input")
-                                        .content_type(InputContentType::Password)
-                                        .mask_toggle()
-                                        .aria_label(t("settings.secret_access_key")),
-                                ),
-                            )
-                            .child(
-                                Field::new().label_indent(false).child(
-                                    Checkbox::new("settings-path-style")
-                                        .label(t("settings.path_style"))
-                                        .checked(self.path_style)
-                                        .on_change(cx.listener(|this, checked, _, cx| {
-                                            this.path_style = *checked;
-                                            cx.notify();
-                                        })),
-                                ),
-                            )
-                            .child(
-                                Field::new().label_indent(false).child(
-                                    Checkbox::new("settings-allow-http")
-                                        .label(t("settings.allow_http"))
-                                        .checked(self.allow_http)
-                                        .on_change(cx.listener(|this, checked, _, cx| {
-                                            this.allow_http = *checked;
-                                            cx.notify();
-                                        })),
-                                ),
-                            ),
+                        Button::new("settings-sync-now")
+                            .label(t("settings.sync_now"))
+                            .outline()
+                            .disabled(restoring)
+                            .on_click(move |_, window, cx| {
+                                let _ = sync_app.update(cx, |app, cx| {
+                                    app.sync_now(window, cx);
+                                });
+                            }),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_security(&self, restoring: bool, cx: &mut Context<Self>) -> AnyElement {
+        let encryption_app = self.app.clone();
+        let encryption_form = cx.entity();
+        let restore_app = self.app.clone();
+        let restore_form = cx.entity();
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(setting_row(
+                t("settings.encryption"),
+                t("settings.encryption_note"),
+                Button::new("settings-encryption")
+                    .label(t("settings.encryption_manage"))
+                    .outline()
+                    .disabled(restoring)
+                    .on_click(move |_, window, cx| {
+                        let form = encryption_form.clone();
+                        let _ = encryption_app.update(cx, |app, cx| {
+                            app.open_encryption(Some(form), window, cx);
+                        });
+                    }),
+                cx,
+            ))
+            .child(Separator::horizontal())
+            .child(setting_row(
+                t("settings.restore"),
+                t("settings.restore_note"),
+                Button::new("settings-restore")
+                    .label(t(if restoring {
+                        "settings.restoring"
+                    } else {
+                        "settings.restore_action"
+                    }))
+                    .outline()
+                    .loading(restoring)
+                    .disabled(restoring)
+                    .on_click(move |_, window, cx| {
+                        let form = restore_form.clone();
+                        let _ = restore_app.update(cx, |app, cx| {
+                            app.restore_vault(form, window, cx);
+                        });
+                    }),
+                cx,
+            ))
+            .into_any_element()
+    }
+}
+
+/// A title and its explanation on the leading side, with the control they describe trailing.
+fn setting_row(
+    title: SharedString,
+    note: SharedString,
+    control: impl IntoElement,
+    cx: &App,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .gap_4()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().text_sm().font_medium().child(title))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
+impl Render for SettingsForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let restoring = self
+            .app
+            .upgrade()
+            .is_some_and(|app| app.read(cx).restore_in_flight);
+        let content = match self.page {
+            SettingsPage::General => self.render_general(cx),
+            SettingsPage::Sync => self.render_sync(restoring, cx),
+            SettingsPage::Security => self.render_security(restoring, cx),
+        };
+        div().flex().size_full().child(self.render_nav(cx)).child(
+            // Keyed by page so that each one keeps its own scroll position.
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scrollbar()
+                .id(self.page.content_id())
+                .p_4()
+                .child(content),
+        )
     }
 }

@@ -25,8 +25,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, ListOffset,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    div, px, rems,
+    ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, div, px, rems,
 };
 use notas_core::config::{self, AppPaths, Config, Language, ThemePreference};
 use notas_core::index::SearchHit;
@@ -45,7 +45,7 @@ use crate::model::{
     SaveState, SyncReportSection, SyncStatus, UiState, ViewMode, load_ui_state, save_ui_state,
 };
 use crate::search::{self, SearchRow, SearchScope, TitleHit};
-use crate::settings::{SettingsForm, SettingsValues};
+use crate::settings::{SettingsForm, SettingsPage, SettingsValues};
 use crate::sync_worker::{
     self, SecurityEvent, SecurityFailureKind, SecurityOperation, SecurityProtocol, SyncCommand,
     SyncContext, SyncEvent, VaultLockState,
@@ -58,6 +58,8 @@ const WATCH_DEBOUNCE_MS: u64 = 300;
 const SEARCH_DEBOUNCE_MS: u64 = 120;
 const SCROLL_TICK_MS: u64 = 16;
 pub(crate) const SCROLL_SUPPRESS_MS: u64 = 130;
+/// Dialog margins, title, and footer around the settings pages.
+const SETTINGS_DIALOG_CHROME: Pixels = px(168.);
 const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 const SIDEBAR_MAX_WIDTH: f32 = 520.0;
 
@@ -2316,7 +2318,7 @@ impl NotasApp {
         } else if self.last_sync_report.is_some() {
             self.open_sync_report(window, cx);
         } else {
-            self.open_settings(window, cx);
+            self.open_settings(SettingsPage::Sync, window, cx);
         }
     }
 
@@ -2979,6 +2981,7 @@ impl NotasApp {
         let mut values = form.read(cx).values(cx);
         values.s3.encryption_required |= self.config.s3.encryption_required;
         if values.vault.trim().is_empty() {
+            form.update(cx, |form, cx| form.show_page(SettingsPage::General, cx));
             push_notice(
                 window,
                 cx,
@@ -2988,6 +2991,7 @@ impl NotasApp {
             return;
         }
         if !values.s3.is_configured() {
+            form.update(cx, |form, cx| form.show_page(SettingsPage::Sync, cx));
             push_notice(
                 window,
                 cx,
@@ -3111,110 +3115,55 @@ impl NotasApp {
         cx.notify();
     }
 
-    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_settings(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings_dialog_id.is_some() {
             return;
         }
-        let form = if self.restore_in_flight {
-            self.settings_form
-                .clone()
-                .unwrap_or_else(|| cx.new(|cx| SettingsForm::new(&self.config, window, cx)))
-        } else {
-            cx.new(|cx| SettingsForm::new(&self.config, window, cx))
-        };
-        self.settings_form = Some(form.clone());
         let app = cx.entity().downgrade();
+        let running_form = self
+            .settings_form
+            .clone()
+            .filter(|_| self.restore_in_flight);
+        let form = running_form.unwrap_or_else(|| {
+            cx.new(|cx| SettingsForm::new(app.clone(), page, &self.config, window, cx))
+        });
+        self.settings_form = Some(form.clone());
         let app_state = cx.entity().clone();
         let dialog_slot = Rc::new(Cell::new(None::<DialogId>));
         let close_slot = dialog_slot.clone();
         let close_app = app.clone();
-        let id = window.open_dialog(cx, move |dialog, _, cx| {
+        let id = window.open_dialog(cx, move |dialog, window, cx| {
             let restoring = app_state.read(cx).restore_in_flight;
-            let testing = form.read(cx).testing;
-            let test_form = form.clone();
-            let test_app = app.clone();
-            let restore_form = form.clone();
-            let restore_app = app.clone();
-            let encryption_form = form.clone();
-            let encryption_app = app.clone();
-            let sync_app = app.clone();
             let cancel_app = app.clone();
             let save_form = form.clone();
             let save_app = app.clone();
             let on_close_slot = close_slot.clone();
             let on_close_app = close_app.clone();
+            // One height for every page, so that switching pages does not move the footer. Small
+            // windows keep room for the dialog's own title, footer, and margins.
+            let height = rems(31.5)
+                .to_pixels(window.rem_size())
+                .min(window.viewport_size().height - SETTINGS_DIALOG_CHROME);
             dialog
                 .title(crate::i18n::t("settings.title"))
-                .w(px(580.))
+                .w(px(760.))
                 .child(
                     div()
-                        .id("settings-form-scroll")
-                        .max_h(rems(26.))
-                        .overflow_y_scroll()
+                        .h(height)
+                        .flex_shrink_0()
+                        // Cancel the dialog's fixed inset so that the page divides edge to edge.
+                        .mx(px(-16.))
+                        .border_y_1()
+                        .border_color(cx.theme().border)
                         .child(form.clone()),
                 )
                 .footer(
                     DialogFooter::new()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new("settings-encryption")
-                                .label(crate::i18n::t("settings.encryption"))
-                                .outline()
-                                .disabled(restoring)
-                                .on_click(move |_, window, cx| {
-                                    let form = encryption_form.clone();
-                                    let _ = encryption_app.update(cx, |app, cx| {
-                                        app.open_encryption(Some(form), window, cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("settings-restore")
-                                .label(crate::i18n::t(if restoring {
-                                    "settings.restoring"
-                                } else {
-                                    "settings.restore"
-                                }))
-                                .tooltip(crate::i18n::t("settings.restore_tooltip"))
-                                .outline()
-                                .loading(restoring)
-                                .disabled(restoring)
-                                .on_click(move |_, window, cx| {
-                                    let form = restore_form.clone();
-                                    let _ = restore_app.update(cx, |app, cx| {
-                                        app.restore_vault(form, window, cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("settings-test")
-                                .label(crate::i18n::t(if testing {
-                                    "settings.testing"
-                                } else {
-                                    "settings.test_connection"
-                                }))
-                                .outline()
-                                .loading(testing)
-                                .disabled(restoring || testing)
-                                .on_click(move |_, window, cx| {
-                                    let form = test_form.clone();
-                                    let _ = test_app.update(cx, |app, cx| {
-                                        app.test_connection(form, window, cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("settings-sync-now")
-                                .label(crate::i18n::t("settings.sync_now"))
-                                .outline()
-                                .disabled(restoring)
-                                .on_click(move |_, window, cx| {
-                                    let _ = sync_app.update(cx, |app, cx| {
-                                        app.sync_now(window, cx);
-                                    });
-                                }),
-                        )
                         .child(
                             Button::new("settings-cancel")
                                 .label(crate::i18n::t("common.cancel"))
@@ -3262,7 +3211,7 @@ impl NotasApp {
         self.settings_dialog_id = Some(id);
     }
 
-    fn test_connection(
+    pub(crate) fn test_connection(
         &mut self,
         form: Entity<SettingsForm>,
         window: &mut Window,
@@ -3368,6 +3317,7 @@ impl NotasApp {
             match dunce::canonicalize(&path) {
                 Ok(canonical) if canonical.is_dir() => Some(canonical),
                 _ => {
+                    form.update(cx, |form, cx| form.show_page(SettingsPage::General, cx));
                     push_notice(
                         window,
                         cx,
