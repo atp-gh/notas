@@ -1,14 +1,14 @@
 # Notas
 
 <p align="center">
-  <img src="../assets/readme/hero.svg" width="100%" alt="Notas — 本地优先的 Linux Markdown 笔记应用，使用纯文本文件，并可选支持端到端加密的 S3 兼容同步">
+  <img src="../assets/readme/hero.svg" width="100%" alt="Notas — 本地优先的 Linux/Windows Markdown 笔记应用，使用纯文本文件，并可选支持端到端加密的 S3 兼容同步">
 </p>
 
 <p align="center">
   <a href="../README.md">English</a> | <strong>简体中文</strong>
 </p>
 
-Notas 是一款本地优先的 Linux Markdown 笔记桌面应用。仓库（vault）就是一个存放纯 UTF-8 Markdown 文件的文件夹，即使不用 Notas 也能正常使用：文件夹就是真实目录，附件存放在 `_assets/` 中，其他工具所做的修改也会被自动识别。可选的 S3 兼容同步可让多台设备保持一致，支持或不支持端到端加密均可。
+Notas 是一款本地优先的 Linux 与 Windows Markdown 笔记桌面应用。仓库（vault）就是一个存放纯 UTF-8 Markdown 文件的文件夹，即使不用 Notas 也能正常使用：文件夹就是真实目录，附件存放在 `_assets/` 中，其他工具所做的修改也会被自动识别。可选的 S3 兼容同步可让多台设备保持一致，支持或不支持端到端加密均可。
 
 ## 功能特性
 
@@ -17,15 +17,16 @@ Notas 是一款本地优先的 Linux Markdown 笔记桌面应用。仓库（vaul
 - **搜索标题与内容。** `Ctrl+P` 打开统一搜索，支持标题/文件夹模糊匹配和全文结果；`Ctrl+Shift+F` 直接搜索内容。SQLite FTS5 trigram 索引支持 CJK 与子串查询，结果可定位到匹配行。
 - **将图片保存在仓库中。** 粘贴剪贴板图片或选择本地文件，Notas 会将其存入 `_assets/` 并插入相对 Markdown 链接。远程图片 URL 会按原样插入。
 - **在冲突中保留双方更改的同步。** S3 兼容同步通过条件写入的清单（manifest）提交，对象不可变，同一笔记双方修改时以冲突副本保留两个版本而不是覆盖，并在执行破坏性删除计划前要求明确确认。
-- **可选的端到端加密。** 加密远程清单和对象，将仓库密钥存储在 Secret Service 或受 Argon2id 保护的密码文件中，通过六词校验配对设备，并使用 24 词恢复短语或二维码进行恢复。
+- **可选的端到端加密。** 加密远程清单和对象，将仓库密钥存储在操作系统的凭据存储中（Linux 为 Secret Service，Windows 为凭据管理器）或受 Argon2id 保护的密码文件中，通过六词校验配对设备，并使用 24 词恢复短语或二维码进行恢复。
 
 ## 快速开始
 
-系统要求：Linux 桌面环境（Wayland 或 X11），Rust 1.100 或更高版本。
+系统要求：Linux 桌面环境（Wayland 或 X11）或 Windows 10/11，Rust 1.100 或更高版本；Windows 上还需安装 Visual Studio C++ 生成工具和 Windows SDK。
 
 ```bash
 cargo build --release -p notas-app
-./target/release/notas
+./target/release/notas        # Linux
+.\target\release\notas.exe    # Windows
 ```
 
 首次启动时，选择一个文件夹作为仓库，然后：
@@ -56,7 +57,7 @@ Notas 同步 Markdown 笔记、`_assets/` 下的二进制附件以及删除操�
 - **从远程恢复…** 会将当前远程笔记下载到不存在或为空的仓库文件夹，且不会修改远程清单。
 - 关闭同步会保留 S3 配置，并暂停自动同步和手动同步。
 
-凭据以明文形式保存在 `$XDG_CONFIG_HOME/notas/config.toml`（权限为 `0600`）。请使用仅限所同步存储桶和前缀的专用访问密钥。
+凭据以明文形式保存在[数据存放位置](#数据存放位置)所列的配置文件中，仅当前用户账户可读。请使用仅限所同步存储桶和前缀的专用访问密钥。
 
 ### 端到端加密（可选）
 
@@ -72,12 +73,13 @@ E2EE 仅保护远程数据。本地仓库文件、`_assets/`、SQLite 搜索索�
 
 ## 数据存放位置
 
-| 数据 | 位置 |
-| --- | --- |
-| 笔记、文件夹、附件 | 你选择的仓库文件夹（受管理的图片位于 `_assets/`） |
-| 配置（包括 S3 凭据） | `$XDG_CONFIG_HOME/notas/config.toml`（`0600`） |
-| 设备 ID | `$XDG_DATA_HOME/notas/device_id` |
-| 搜索索引、同步基线、界面状态、密钥库 | `$XDG_DATA_HOME/notas/vaults/<vault-key>/` |
+| 数据 | Linux | Windows |
+| --- | --- | --- |
+| 笔记、文件夹、附件 | 你选择的仓库文件夹（受管理的图片位于 `_assets/`） | 你选择的仓库文件夹（受管理的图片位于 `_assets/`） |
+| 配置（包括 S3 凭据） | `$XDG_CONFIG_HOME/notas/config.toml`（`0600`） | `%APPDATA%\notas\config.toml` |
+| 设备 ID | `$XDG_DATA_HOME/notas/device_id` | `%LOCALAPPDATA%\notas\device_id` |
+| 搜索索引、同步基线、界面状态、密码密钥库 | `$XDG_DATA_HOME/notas/vaults/<vault-key>/` | `%LOCALAPPDATA%\notas\vaults\<vault-key>\` |
+| 加密同步的仓库密钥 | Secret Service，或上文的密码密钥库 | Windows 凭据管理器，或上文的密码密钥库 |
 
 `NOTAS_VAULT`、`NOTAS_S3_*` 和 `NOTAS_SYNC_ENABLED` 会在启动时覆盖配置。
 

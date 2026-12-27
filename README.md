@@ -1,14 +1,14 @@
 # Notas
 
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="Notas — local-first Markdown notes for Linux with plain files and optional end-to-end encrypted S3-compatible sync">
+  <img src="./assets/readme/hero.svg" width="100%" alt="Notas — local-first Markdown notes for Linux and Windows with plain files and optional end-to-end encrypted S3-compatible sync">
 </p>
 
 <p align="center">
   <strong>English</strong> | <a href="./docs/README-zh_cn.md">简体中文</a>
 </p>
 
-Notas is a local-first Markdown notes desktop app for Linux. A vault is a folder of plain UTF-8 Markdown files that stays useful without Notas: folders are real directories, attachments live in `_assets/`, and edits made in other tools are picked up automatically. Optional S3-compatible sync keeps devices in step, with or without end-to-end encryption.
+Notas is a local-first Markdown notes desktop app for Linux and Windows. A vault is a folder of plain UTF-8 Markdown files that stays useful without Notas: folders are real directories, attachments live in `_assets/`, and edits made in other tools are picked up automatically. Optional S3-compatible sync keeps devices in step, with or without end-to-end encryption.
 
 ## Features
 
@@ -17,15 +17,16 @@ Notas is a local-first Markdown notes desktop app for Linux. A vault is a folder
 - **Search titles and contents.** `Ctrl+P` opens unified search with fuzzy title/folder matching and full-text results; `Ctrl+Shift+F` searches contents directly. The SQLite FTS5 trigram index supports CJK and substring queries, and results open at the matching line.
 - **Keep images in the vault.** Paste a clipboard image or pick a local file, and Notas stores it under `_assets/` and inserts a relative Markdown link. Remote image URLs are inserted as-is.
 - **Sync that preserves conflicts.** S3-compatible sync commits through a conditionally written manifest, stores immutable objects, keeps both versions as conflict copies instead of overwriting, and asks for explicit confirmation before destructive deletion plans.
-- **Optional end-to-end encryption.** Encrypt remote manifests and objects, store vault keys in Secret Service or an Argon2id-protected password file, pair devices with a six-word check, and recover with a 24-word phrase or QR code.
+- **Optional end-to-end encryption.** Encrypt remote manifests and objects, store vault keys in the operating system credential store (Secret Service on Linux, Windows Credential Manager on Windows) or an Argon2id-protected password file, pair devices with a six-word check, and recover with a 24-word phrase or QR code.
 
 ## Get started
 
-Requirements: Rust 1.100 or newer on a Linux desktop with Wayland or X11.
+Requirements: Rust 1.100 or newer on a Linux desktop with Wayland or X11, or on Windows 10/11 with the Visual Studio C++ Build Tools and a Windows SDK installed.
 
 ```bash
 cargo build --release -p notas-app
-./target/release/notas
+./target/release/notas        # Linux
+.\target\release\notas.exe    # Windows
 ```
 
 On first launch, choose a folder to use as your vault, then:
@@ -56,7 +57,7 @@ Notas syncs Markdown notes, binary attachments under `_assets/`, and deletions (
 - **Restore from remote…** downloads the current remote notes into a missing or empty vault folder without modifying the remote manifest.
 - Turning sync off keeps the S3 configuration and pauses automatic and manual sync.
 
-Credentials are stored in plain text in `$XDG_CONFIG_HOME/notas/config.toml` with mode `0600`. Use a dedicated access key scoped to the bucket and prefix you sync.
+Credentials are stored in plain text in the configuration file shown under [Where data lives](#where-data-lives), readable only by your user. Use a dedicated access key scoped to the bucket and prefix you sync.
 
 ### End-to-end encryption (optional)
 
@@ -72,12 +73,13 @@ E2EE protects remote data only. Local vault files, `_assets/`, the SQLite search
 
 ## Where data lives
 
-| Data | Location |
-| --- | --- |
-| Notes, folders, attachments | Your chosen vault folder (`_assets/` for managed images) |
-| Configuration (including S3 credentials) | `$XDG_CONFIG_HOME/notas/config.toml` (`0600`) |
-| Device ID | `$XDG_DATA_HOME/notas/device_id` |
-| Search index, sync baseline, UI state, keystore | `$XDG_DATA_HOME/notas/vaults/<vault-key>/` |
+| Data | Linux | Windows |
+| --- | --- | --- |
+| Notes, folders, attachments | Your chosen vault folder (`_assets/` for managed images) | Your chosen vault folder (`_assets/` for managed images) |
+| Configuration (including S3 credentials) | `$XDG_CONFIG_HOME/notas/config.toml` (`0600`) | `%APPDATA%\notas\config.toml` |
+| Device ID | `$XDG_DATA_HOME/notas/device_id` | `%LOCALAPPDATA%\notas\device_id` |
+| Search index, sync baseline, UI state, password keystore | `$XDG_DATA_HOME/notas/vaults/<vault-key>/` | `%LOCALAPPDATA%\notas\vaults\<vault-key>\` |
+| Vault keys for encrypted sync | Secret Service, or the password keystore above | Windows Credential Manager, or the password keystore above |
 
 `NOTAS_VAULT`, `NOTAS_S3_*`, and `NOTAS_SYNC_ENABLED` override configuration at startup.
 

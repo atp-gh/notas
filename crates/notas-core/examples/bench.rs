@@ -198,10 +198,35 @@ fn main() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     })?;
 
+    #[cfg(not(windows))]
     if let Ok(status) = fs::read_to_string("/proc/self/status")
         && let Some(line) = status.lines().find(|line| line.starts_with("VmRSS:"))
     {
         println!("process_{}", line.trim());
     }
+    #[cfg(windows)]
+    println!("process_VmRSS:    {} kB", working_set_kilobytes());
     Ok(())
+}
+
+/// Resident set size of this process in kilobytes, reported like `VmRSS` on Linux.
+#[cfg(windows)]
+fn working_set_kilobytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or_default(),
+        ..Default::default()
+    };
+    // SAFETY: `counters` is a valid output buffer whose `cb` holds its own size.
+    let retrieved =
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if retrieved != 0 {
+        counters.WorkingSetSize as u64 / 1024
+    } else {
+        0
+    }
 }

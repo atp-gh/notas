@@ -1,6 +1,7 @@
 //! UI integration tests for the Notas application shell and core workflows.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,6 +37,12 @@ use zeroize::Zeroizing;
 
 fn paths_for(temp: &TempDir) -> AppPaths {
     AppPaths::new(temp.path().join("config"), temp.path().join("data"))
+}
+
+/// The root the application reports for an existing vault directory. It canonicalizes the path
+/// when opening the vault, and temporary directories on Windows use 8.3 short names.
+fn opened_root(path: &Path) -> std::path::PathBuf {
+    dunce::canonicalize(path).unwrap()
 }
 
 async fn launch(cx: &mut TestAppContext, paths: AppPaths) -> (AnyWindowHandle, Entity<NotasApp>) {
@@ -240,20 +247,23 @@ async fn onboarding_opens_a_vault_and_persists_config(cx: &mut TestAppContext) {
 
     app_read(cx, &app, |state| {
         let opened = state.vault.as_ref().expect("vault opened");
-        assert_eq!(opened.root, fs::canonicalize(&vault).unwrap());
+        assert_eq!(opened.root, dunce::canonicalize(&vault).unwrap());
         assert!(state.onboarding_error.is_none());
         assert_eq!(state.notes.len(), 1);
         assert_eq!(state.notes[0].rel_path, "Welcome.md");
     });
 
     let saved = config::load_config(&paths).unwrap();
-    assert_eq!(saved.vault, Some(fs::canonicalize(&vault).unwrap()));
-    let mode = fs::metadata(paths.config_file())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
+    assert_eq!(saved.vault, Some(dunce::canonicalize(&vault).unwrap()));
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(paths.config_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }
 
 #[gpui_kit::test]
@@ -761,12 +771,15 @@ async fn settings_dialog_preserves_encryption_requirement_when_saving_s3_credent
     assert_eq!(saved.s3.prefix, "notas");
     assert!(!saved.s3.allow_http);
     assert!(saved.s3.encryption_required);
-    let mode = fs::metadata(paths.config_file())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(paths.config_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }
 
 #[gpui_kit::test]
@@ -826,7 +839,7 @@ async fn status_bar_sync_switch_pauses_and_resumes_configured_sync(cx: &mut Test
     .unwrap();
     flush(cx);
 
-    let expected_vault = fs::canonicalize(&vault).unwrap();
+    let expected_vault = dunce::canonicalize(&vault).unwrap();
     let expected_s3 = test_s3();
     app_read(cx, &app, |state| {
         assert!(state.config.sync_enabled);
@@ -1711,6 +1724,7 @@ fn percentile(sorted: &[f64], fraction: f64) -> f64 {
     sorted[index.min(sorted.len() - 1)]
 }
 
+#[cfg(not(windows))]
 fn rss_megabytes() -> f64 {
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     status
@@ -1720,6 +1734,26 @@ fn rss_megabytes() -> f64 {
         .and_then(|kilobytes| kilobytes.parse::<f64>().ok())
         .map(|kilobytes| kilobytes / 1024.0)
         .unwrap_or(0.0)
+}
+
+#[cfg(windows)]
+fn rss_megabytes() -> f64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or_default(),
+        ..Default::default()
+    };
+    // SAFETY: `counters` is a valid output buffer whose `cb` holds its own size.
+    let retrieved =
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if retrieved == 0 {
+        return 0.0;
+    }
+    counters.WorkingSetSize as f64 / (1024.0 * 1024.0)
 }
 
 /// Settle the preview and return the slowest frame produced while doing so.
@@ -2661,7 +2695,7 @@ async fn restore_adopts_context_when_startup_vault_is_missing(cx: &mut TestAppCo
     })
     .unwrap();
 
-    let canonical = fs::canonicalize(&vault).unwrap();
+    let canonical = dunce::canonicalize(&vault).unwrap();
     app_read(cx, &app, |state| {
         assert_eq!(
             state.vault.as_ref().map(|vault| &vault.root),
@@ -2685,12 +2719,15 @@ async fn restore_adopts_context_when_startup_vault_is_missing(cx: &mut TestAppCo
         ));
     });
     let saved = config::load_config(&paths).unwrap();
-    assert_eq!(saved.vault, Some(canonical));
+    assert_eq!(saved.vault, Some(canonical.clone()));
     assert_eq!(saved.s3.bucket, "notes-bucket");
     let commands = drain_sync_commands(cx, &app);
+    // Ongoing sync is keyed by the restored vault's canonical root, not by the missing
+    // directory path the restore started from.
+    let state_path = paths.vault_sync_state_path(&canonical);
     assert!(commands.iter().any(|command| {
         matches!(command, SyncCommand::Configure(configured) if configured.vault_root.as_ref() == saved.vault.as_ref()
-            && configured.state_path.as_ref() == context.state_path.as_ref())
+            && configured.state_path.as_ref() == Some(&state_path))
     }));
 }
 
@@ -2937,7 +2974,7 @@ async fn encryption_migration_requires_saved_confirmation_and_caches_qr(cx: &mut
             target_prefix,
             password,
         } => {
-            assert_eq!(context.vault_root.as_ref(), Some(&vault));
+            assert_eq!(context.vault_root.as_ref(), Some(&opened_root(&vault)));
             assert_eq!(target_prefix, "secure-v2");
             assert_eq!(
                 password.as_ref().map(|password| password.as_str()),
@@ -3097,7 +3134,10 @@ async fn encryption_migration_requires_saved_confirmation_and_caches_qr(cx: &mut
     app_read(cx, &app, |state| {
         assert_eq!(state.config.s3.prefix, "notas");
         assert!(state.migration_config_pending.is_some());
-        assert_eq!(state.vault.as_ref().map(|vault| &vault.root), Some(&vault));
+        assert_eq!(
+            state.vault.as_ref().map(|vault| &vault.root),
+            Some(&opened_root(&vault))
+        );
     });
     fs::remove_file(&paths.config_dir).unwrap();
     fs::create_dir_all(&paths.config_dir).unwrap();
@@ -3355,7 +3395,10 @@ async fn encryption_new_device_pairing_adopts_context_after_sas(cx: &mut TestApp
     })
     .unwrap();
     app_read(cx, &app, |state| {
-        assert_eq!(state.vault.as_ref().map(|vault| &vault.root), Some(&vault));
+        assert_eq!(
+            state.vault.as_ref().map(|vault| &vault.root),
+            Some(&opened_root(&vault))
+        );
         assert!(state.encryption_dialog_id.is_some());
     });
     fs::remove_file(&paths.config_dir).unwrap();
@@ -3522,7 +3565,7 @@ async fn encryption_reconfigure_invalidates_old_completions_and_syncs_acknowledg
         },
     );
     app_read(cx, &app, |state| {
-        assert_eq!(state.config.vault.as_ref(), Some(&vault_b));
+        assert_eq!(state.config.vault.as_ref(), Some(&opened_root(&vault_b)));
         assert_eq!(state.config.s3.prefix, "notas");
         assert!(!state.plaintext_backup_acknowledged);
     });
@@ -3748,7 +3791,9 @@ async fn encryption_migration_uses_unsaved_form_context_for_prepare_and_completi
     let operation_id = request.operation_id;
     let context = match &request.command {
         SecurityCommand::PrepareMigration { context, .. } => {
-            assert_eq!(context.vault_root.as_ref(), Some(&vault_b));
+            // An unsaved form value is only made absolute, never canonicalized.
+            let typed_root = std::path::absolute(&vault_b).ok();
+            assert_eq!(context.vault_root.as_ref(), typed_root.as_ref());
             assert_eq!(context.s3.as_ref().unwrap().prefix, "b-source");
             context.clone()
         }
@@ -3770,12 +3815,12 @@ async fn encryption_migration_uses_unsaved_form_context_for_prepare_and_completi
         },
     );
     app_read(cx, &app, |state| {
-        assert_eq!(state.config.vault.as_ref(), Some(&vault_b));
+        assert_eq!(state.config.vault.as_ref(), Some(&opened_root(&vault_b)));
         assert_eq!(state.config.s3.prefix, "b-target");
         assert!(state.config.s3.encryption_required);
         assert_eq!(
             state.vault.as_ref().map(|vault| &vault.root),
-            Some(&vault_b)
+            Some(&opened_root(&vault_b))
         );
     });
     assert!(config::load_config(&paths).unwrap().s3.encryption_required);

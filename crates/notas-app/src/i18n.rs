@@ -197,6 +197,40 @@ pub fn revoke_warning(alias: &str) -> String {
     .into_owned()
 }
 
+/// Locale key naming the credential store behind the system keystore on this platform: Secret
+/// Service on Linux and Credential Manager on Windows.
+#[cfg(not(target_os = "windows"))]
+const SYSTEM_STORE_KEY: &str = "encryption.store_secret_service";
+#[cfg(target_os = "windows")]
+const SYSTEM_STORE_KEY: &str = "encryption.store_credential_manager";
+
+/// Render `key`, a template whose only placeholder is the localized platform store name.
+fn with_system_store(key: &'static str) -> SharedString {
+    let locale = current_language().code();
+    let store = rust_i18n::t!(SYSTEM_STORE_KEY, locale = locale);
+    SharedString::from(rust_i18n::t!(key, locale = locale, store = store).into_owned())
+}
+
+/// Status line for vault credentials kept in the operating system's credential store.
+pub fn keystore_system_status() -> SharedString {
+    with_system_store("encryption.keystore_system")
+}
+
+/// Status line shown when only an encrypted password file can hold the vault credentials.
+pub fn keystore_password_required() -> SharedString {
+    with_system_store("encryption.keystore_password_required")
+}
+
+/// Label of the storage password field, which the system keystore makes optional.
+pub fn optional_password_label() -> SharedString {
+    with_system_store("encryption.optional_password")
+}
+
+/// Explanation under the storage password field.
+pub fn password_fallback_note() -> SharedString {
+    with_system_store("encryption.password_fallback_note")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

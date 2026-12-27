@@ -42,11 +42,13 @@ pub use engine::{
     DeletionDirection, DeletionResolution, PlannedDeletion, SyncOptions, SyncOutcome, SyncPlan,
     SyncReport, conflict_copy_rel_path, resolve_sync, restore_vault, run_sync,
 };
+#[cfg(target_os = "windows")]
+pub use keystore::CredentialManagerKeystore;
 #[cfg(any(test, feature = "test-util"))]
 pub use keystore::InMemoryKeystore;
-pub use keystore::{
-    Keystore, PASSWORD_KEYSTORE_VERSION, PasswordKeystore, SecretServiceKeystore, VaultSecrets,
-};
+#[cfg(target_os = "linux")]
+pub use keystore::SecretServiceKeystore;
+pub use keystore::{Keystore, PASSWORD_KEYSTORE_VERSION, PasswordKeystore, VaultSecrets};
 pub use manifest::{
     MANIFEST_SCHEMA_VERSION, Manifest, ManifestEntry, TOMBSTONE_TTL_SECS, manifest_path,
     object_path,
@@ -63,6 +65,14 @@ pub use recovery::{
     publish_initial_keyset, recover_vault, revoke_device, rotate_keyset,
 };
 pub use state::{CachedFile, LocalSyncState, load_sync_state, save_sync_state};
+
+/// The credential store provided by the operating system: Secret Service on Linux and Credential
+/// Manager on Windows, the two desktop platforms Notas supports. Applications fall back to
+/// [`PasswordKeystore`] only after its `connect()` fails.
+#[cfg(target_os = "linux")]
+pub type SystemKeystore = SecretServiceKeystore;
+#[cfg(target_os = "windows")]
+pub type SystemKeystore = CredentialManagerKeystore;
 
 /// Version of the local sync state file.
 pub const STATE_SCHEMA_VERSION: u32 = 3;
@@ -147,9 +157,9 @@ pub enum SyncError {
     Keystore(String),
     #[error("invalid keystore data: {0}")]
     InvalidKeystore(String),
-    #[error("secret service is unavailable: {0}")]
-    SecretServiceUnavailable(String),
-    #[error("secret service vault item is locked")]
+    #[error("the operating system credential store is unavailable: {0}")]
+    SystemKeystoreUnavailable(String),
+    #[error("vault credentials are locked")]
     KeystoreLocked,
     #[error("i/o error at {path}: {source}")]
     Io {

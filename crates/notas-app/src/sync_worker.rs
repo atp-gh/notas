@@ -12,8 +12,8 @@ use notas_core::sync::{
     DeletionResolution, ENCRYPTED_MANIFEST_SCHEMA_VERSION, Keystore as _, LocalSyncState,
     MANIFEST_SCHEMA_VERSION, Manifest, ManifestHeader, MigrationOptions, PairingChallenge,
     PairingPoll, PasswordKeystore, PendingPairing, PreparedMigration, PreparedRecoveryReplacement,
-    SecretServiceKeystore, SecurityRefresh, SyncError, SyncOptions, SyncOutcome, SyncPlan,
-    SyncReport, VaultSecrets, approve_pairing, begin_pairing, build_s3_store, check_connection,
+    SecurityRefresh, SyncError, SyncOptions, SyncOutcome, SyncPlan, SyncReport, SystemKeystore,
+    VaultSecrets, approve_pairing, begin_pairing, build_s3_store, check_connection,
     commit_recovery_replacement, create_pairing_response, load_pairing_request, load_sync_state,
     manifest_path, open_manifest, parse_recovery_phrase, prepare_migration,
     prepare_recovery_replacement, recover_vault, refresh_security, resolve_sync, restore_vault,
@@ -184,7 +184,8 @@ pub enum VaultLockState {
 pub enum KeystoreStatus {
     #[default]
     None,
-    SecretService,
+    /// The operating system credential store: Secret Service or Credential Manager.
+    System,
     PasswordFile,
     PasswordRequired,
 }
@@ -352,7 +353,7 @@ pub enum SyncEvent {
 
 enum KeystoreState {
     None,
-    SecretService(SecretServiceKeystore),
+    System(SystemKeystore),
     Password(PasswordKeystore),
     PasswordLocked {
         path: PathBuf,
@@ -363,7 +364,7 @@ enum KeystoreState {
 impl KeystoreState {
     fn save(&self, secrets: &VaultSecrets) -> Result<(), SyncError> {
         match self {
-            Self::SecretService(keystore) => keystore.save(secrets),
+            Self::System(keystore) => keystore.save(secrets),
             Self::Password(keystore) => keystore.save(secrets),
             Self::PasswordLocked { .. } | Self::None => Err(SyncError::KeystoreLocked),
         }
@@ -371,7 +372,7 @@ impl KeystoreState {
 
     fn load(&self, vault_id: &str) -> Result<Option<VaultSecrets>, SyncError> {
         match self {
-            Self::SecretService(keystore) => keystore.load(vault_id),
+            Self::System(keystore) => keystore.load(vault_id),
             Self::Password(keystore) => keystore.load(vault_id),
             Self::PasswordLocked { .. } | Self::None => Err(SyncError::KeystoreLocked),
         }
@@ -380,7 +381,7 @@ impl KeystoreState {
     fn status(&self) -> KeystoreStatus {
         match self {
             Self::None => KeystoreStatus::None,
-            Self::SecretService(_) => KeystoreStatus::SecretService,
+            Self::System(_) => KeystoreStatus::System,
             Self::Password(_) => KeystoreStatus::PasswordFile,
             Self::PasswordLocked {
                 requires_password, ..
@@ -482,23 +483,23 @@ impl ActiveSync {
             || password_file_exists;
         let vault_id = remote_vault_id.or_else(|| local_state.vault_id.clone());
 
-        let mut secret_service = None;
-        let mut secret_probe = None;
+        let mut system_keystore = None;
+        let mut keystore_probe = None;
         if !password_file_exists
             && let Some(id) = vault_id.as_deref()
-            && let Ok(service) = SecretServiceKeystore::connect()
+            && let Ok(keystore) = SystemKeystore::connect()
         {
-            match service.load(id) {
+            match keystore.load(id) {
                 Ok(secrets) => {
                     encrypted_evidence |= secrets.is_some();
-                    secret_probe = Some(Ok(secrets));
+                    keystore_probe = Some(Ok(secrets));
                 }
                 Err(error) if !encrypted_evidence && !s3.encryption_required => {
                     return Err(error);
                 }
-                Err(error) => secret_probe = Some(Err(error)),
+                Err(error) => keystore_probe = Some(Err(error)),
             }
-            secret_service = Some(service);
+            system_keystore = Some(keystore);
         }
         if s3.encryption_required && !encrypted_evidence {
             return Err(SyncError::EncryptionRequired);
@@ -526,19 +527,19 @@ impl ActiveSync {
                 },
                 true,
             )
-        } else if let Some(service) = secret_service {
-            match secret_probe {
+        } else if let Some(keystore) = system_keystore {
+            match keystore_probe {
                 Some(Ok(secrets)) => {
                     let can_unlock = secrets.is_some();
-                    (secrets, KeystoreState::SecretService(service), can_unlock)
+                    (secrets, KeystoreState::System(keystore), can_unlock)
                 }
                 Some(Err(error)) => {
                     let kind =
                         security_failure_kind(&error).unwrap_or(SecurityFailureKind::Keystore);
                     startup_failure = Some((kind, error.to_string()));
-                    (None, KeystoreState::SecretService(service), true)
+                    (None, KeystoreState::System(keystore), true)
                 }
-                None => (None, KeystoreState::SecretService(service), false),
+                None => (None, KeystoreState::System(keystore), false),
             }
         } else {
             (
@@ -617,14 +618,14 @@ impl ActiveSync {
         self.secrets = None;
         self.migrated_secrets = None;
         if self.protocol == SecurityProtocol::Encrypted {
-            let requires_password = !matches!(self.keystore, KeystoreState::SecretService(_));
+            let requires_password = !matches!(self.keystore, KeystoreState::System(_));
             self.keystore = match &self.keystore {
-                KeystoreState::SecretService(_) => SecretServiceKeystore::connect().map_or(
+                KeystoreState::System(_) => SystemKeystore::connect().map_or(
                     KeystoreState::PasswordLocked {
                         path: self.keystore_path.clone(),
                         requires_password: true,
                     },
-                    KeystoreState::SecretService,
+                    KeystoreState::System,
                 ),
                 _ => KeystoreState::PasswordLocked {
                     path: self.keystore_path.clone(),
@@ -648,8 +649,8 @@ impl ActiveSync {
         }
         let vault_id = self.vault_id.clone().ok_or(SyncError::EncryptionRequired)?;
         match &self.keystore {
-            KeystoreState::SecretService(service) => {
-                self.secrets = service.load(&vault_id)?;
+            KeystoreState::System(keystore) => {
+                self.secrets = keystore.load(&vault_id)?;
                 if self.secrets.is_none() {
                     return Err(SyncError::EncryptionRequired);
                 }
@@ -862,12 +863,12 @@ fn keystore_for_new_secrets(
             path, password,
         )));
     }
-    match SecretServiceKeystore::connect() {
-        Ok(service) => Ok(KeystoreState::SecretService(service)),
+    match SystemKeystore::connect() {
+        Ok(keystore) => Ok(KeystoreState::System(keystore)),
         Err(_) => {
             let password = password.ok_or_else(|| {
-                SyncError::SecretServiceUnavailable(
-                    "Secret Service is unavailable; choose a password for encrypted storage".into(),
+                SyncError::SystemKeystoreUnavailable(
+                    "choose a password for encrypted storage".into(),
                 )
             })?;
             Ok(KeystoreState::Password(PasswordKeystore::new(
@@ -2603,7 +2604,7 @@ fn security_failure_kind(error: &SyncError) -> Option<SecurityFailureKind> {
         | SyncError::Migration(_) => Some(SecurityFailureKind::Protocol),
         SyncError::Keystore(_)
         | SyncError::InvalidKeystore(_)
-        | SyncError::SecretServiceUnavailable(_) => Some(SecurityFailureKind::Keystore),
+        | SyncError::SystemKeystoreUnavailable(_) => Some(SecurityFailureKind::Keystore),
         SyncError::Recovery(_) | SyncError::InvalidRecoveryPhrase => {
             Some(SecurityFailureKind::Recovery)
         }

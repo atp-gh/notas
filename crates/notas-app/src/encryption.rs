@@ -22,7 +22,10 @@ use gpui_kit::{
 use qrcode::QrCode;
 use zeroize::Zeroizing;
 
-use crate::i18n::t;
+use crate::i18n::{
+    keystore_password_required, keystore_system_status, optional_password_label,
+    password_fallback_note, t,
+};
 use crate::sync_worker::{
     DeviceSnapshot, KeystoreStatus, PairingRole, SecurityCommand, SecurityEvent,
     SecurityFailureKind, SecurityOperation, SecurityProtocol, SecurityRequest, SecuritySnapshot,
@@ -741,9 +744,9 @@ impl EncryptionPanel {
         };
         let keystore = match self.snapshot.keystore {
             KeystoreStatus::None => None,
-            KeystoreStatus::SecretService => Some(t("encryption.keystore_secret_service")),
+            KeystoreStatus::System => Some(keystore_system_status()),
             KeystoreStatus::PasswordFile => Some(t("encryption.keystore_password_file")),
-            KeystoreStatus::PasswordRequired => Some(t("encryption.keystore_password_required")),
+            KeystoreStatus::PasswordRequired => Some(keystore_password_required()),
         };
         v_flex()
             .gap_1()
@@ -1088,8 +1091,8 @@ impl EncryptionPanel {
                     )
                     .child(
                         Field::new()
-                            .label(t("encryption.optional_password"))
-                            .description(t("encryption.password_fallback_note"))
+                            .label(optional_password_label())
+                            .description(password_fallback_note())
                             .child(self.password_input("encryption-migration-password", true, cx)),
                     ),
             )
@@ -1390,8 +1393,8 @@ impl EncryptionPanel {
             ))
             .child(
                 Field::new()
-                    .label(t("encryption.optional_password"))
-                    .description(t("encryption.password_fallback_note"))
+                    .label(optional_password_label())
+                    .description(password_fallback_note())
                     .child(self.password_input("encryption-new-pairing-password", true, cx)),
             )
             .child(
@@ -1683,8 +1686,8 @@ impl EncryptionPanel {
             .child(self.recovery_input("encryption-reset-recovery", cx))
             .child(
                 Field::new()
-                    .label(t("encryption.optional_password"))
-                    .description(t("encryption.password_fallback_note"))
+                    .label(optional_password_label())
+                    .description(password_fallback_note())
                     .child(self.password_input("encryption-reset-password", true, cx)),
             )
             .child(

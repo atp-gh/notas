@@ -1,18 +1,22 @@
 # Notas agent instructions
 
-Notas is a local-first Markdown notes desktop application for Linux, built with Rust 2024 and
-GPUI Kit, with plaintext and end-to-end-encrypted S3-compatible sync. The repository is a Cargo
-workspace; run the commands below from the repository root.
+Notas is a local-first Markdown notes desktop application for Linux and Windows, built with Rust
+2024 and GPUI Kit, with plaintext and end-to-end-encrypted S3-compatible sync. The repository is a
+Cargo workspace; run the commands below from the repository root.
 
 ## Repository map
 
 - `crates/notas-core`: GPUI-independent services.
-  - `src/config.rs`: XDG paths, TOML configuration, and `NOTAS_*` environment overrides.
+  - `src/config.rs`: platform directories (XDG on Linux, AppData on Windows), TOML configuration,
+    and `NOTAS_*` environment overrides.
   - `src/vault.rs`, `src/fsutil.rs`, `src/watcher.rs`: vault notes and managed `_assets/` files,
-    atomic writes, and filesystem watching.
+    atomic writes (with sharing-violation retries on Windows), and filesystem watching.
   - `src/index.rs`: SQLite FTS5 trigram index and search.
   - `src/sync/`: S3-compatible plaintext/E2EE sync, manifests, merge rules, key management,
     pairing/recovery, migration, and local state.
+  - `src/sync/keystore.rs`: vault-secret storage behind the `Keystore` trait and the
+    `SystemKeystore` alias, which is `SecretServiceKeystore` on Linux and
+    `CredentialManagerKeystore` on Windows; `PasswordKeystore` is the encrypted-file fallback.
   - `tests/sync_engine.rs`, `tests/sync_e2ee.rs`, `tests/sync_migration.rs`,
     `tests/sync_security.rs`: sync, encryption, migration, and key-lifecycle integration tests
     using in-memory or test object stores.
@@ -43,8 +47,10 @@ workspace; run the commands below from the repository root.
 
 ## Setup and commands
 
-The workspace requires Rust 1.100 or newer (`rust-version` in `Cargo.toml`). There is no checked-in
-CI workflow or packaging step.
+The workspace requires Rust 1.100 or newer (`rust-version` in `Cargo.toml`). On Windows use the
+`x86_64-pc-windows-msvc` toolchain with the Visual Studio C++ Build Tools and a Windows SDK
+installed; `rusqlite`, `aws-lc-sys`, and GPUI need them. There is no checked-in CI workflow or
+packaging step.
 
 - Check all targets: `cargo check --workspace --all-targets`
 - Format (modifies source files): `cargo fmt --all`
@@ -60,11 +66,15 @@ CI workflow or packaging step.
 - Run the opt-in live S3 E2EE test (requires an isolated non-production bucket and
   `NOTAS_TEST_S3_*` environment variables; see `crates/notas-core/tests/sync_s3_e2ee_live.rs`):
   `cargo test -p notas-core --test sync_s3_e2ee_live -- --ignored --nocapture --test-threads=1`
+- Run the opt-in Credential Manager round-trip test (Windows only; stores and deletes a throwaway
+  entry in the signed-in user's Credential Manager):
+  `cargo test -p notas-core --lib -- --ignored --nocapture --test-threads=1 credential_manager_round_trip`
 - Run app/UI tests serially: `cargo test -p notas-app -- --test-threads=1`
 - Run one UI test, for example:
   `cargo test -p notas-app tests::editing_autosaves_and_mode_shortcuts_work -- --test-threads=1`
 - Build the release application: `cargo build --release -p notas-app`
-- Launch in a graphical Linux session: `cargo run -p notas-app`
+- Launch in a graphical session: `cargo run -p notas-app` (Windows release builds are windowed
+  applications without a console; debug builds keep one for panic output)
 - Core benchmark (release): `cargo run --release -p notas-core --example bench`
 - App benchmark (release, ignored by default):
   `cargo test --release -p notas-app bench_app_budgets -- --ignored --nocapture --test-threads=1`
@@ -78,7 +88,8 @@ performance-sensitive changes; report measured results in the handoff.
 - Keep `notas-core` independent of GPUI. Keep filesystem, SQLite, and network work off the UI
   thread; communicate with workers through the existing async channels.
 - The vault's plain files are the source of truth. Search indexes, sync baselines, and UI state
-  belong in the XDG data directory, not in the vault.
+  belong in the platform data directory (`$XDG_DATA_HOME/notas` on Linux,
+  `%LOCALAPPDATA%\notas` on Windows), not in the vault.
 - Keep managed attachments under the reserved top-level `_assets/` directory; it is excluded from
   the note tree and index, and imports must use the non-overwriting vault helpers.
 - Preserve the sync protocol's safety rules: immutable BLAKE3-addressed objects (ciphertext hashes
@@ -93,6 +104,14 @@ performance-sensitive changes; report measured results in the handoff.
 - Keep unlocked vault secrets inside `sync_worker`; `encryption.rs` holds UI state, not vault keys.
   Preserve generation/operation IDs and committed/save-only retry handling so stale events cannot
   affect a reconfigured vault and committed remote operations are not repeated.
+- Select credential storage only through `SystemKeystore::connect()`: the encrypted password file
+  is chosen after that call fails, and neither keystore ever falls back to the other silently.
+- Gate platform behavior with `cfg(target_os = ...)` at the existing seams (`AppPaths::discover`,
+  `SystemKeystore`, `reveal_in_file_manager`, `native_file_drafts`) instead of adding feature
+  flags. Canonicalize paths that are shown to users, stored in the configuration, or handed to
+  other programs with `dunce::canonicalize` / `dunce::simplified`; Windows canonical paths carry a
+  verbatim `\\?\` prefix. Replace files atomically through `fsutil::replace_file`, never a bare
+  `fs::rename` over an existing file, and Unix-only assertions in tests stay behind `cfg(unix)`.
 - Do not bypass the trash-backed deletion path or turn a failed trash operation into a silent
   permanent delete.
 - Use the actual GPUI Kit APIs present in the locked dependencies; do not invent component methods
@@ -105,7 +124,10 @@ performance-sensitive changes; report measured results in the handoff.
   when an existing editor/rope or background-worker path can do the work.
 - Add or change UI copy in both `crates/notas-app/locales/en-US.toml` and
   `crates/notas-app/locales/zh-CN.toml`; keep keys and `%{...}` placeholders aligned. Use the `i18n`
-  helpers rather than hard-coding new user-facing strings.
+  helpers rather than hard-coding new user-facing strings. The locale files are embedded when
+  `notas-app` compiles and are not tracked as build inputs, so force a rebuild (for example by
+  touching `src/main.rs`) before testing copy changes. Dialogs scroll inside fixed-height areas and
+  the UI tests only click visible controls, so keep copy from adding lines on any platform.
 - Code comments and commit messages are English. UI copy uses en-US source strings and zh-CN
   translations. User-facing conversation may be Chinese.
 - Use stable dependency versions and commit `Cargo.lock`. `target/` is generated and ignored; do not
@@ -113,8 +135,9 @@ performance-sensitive changes; report measured results in the handoff.
 
 ## Safety and validation boundaries
 
-- The user configuration at `$XDG_CONFIG_HOME/notas/config.toml` contains plaintext S3 credentials
-  and is written with `0600` permissions on Unix. Never commit it, print secrets, or add credentials
+- The user configuration (`$XDG_CONFIG_HOME/notas/config.toml` on Linux, `%APPDATA%\notas\config.toml`
+  on Windows) contains plaintext S3 credentials. It is written with `0600` permissions on Unix and
+  relies on the user-profile ACL on Windows. Never commit it, print secrets, or add credentials
   to tests, fixtures, logs, or this file. `NOTAS_*` environment variables can override configuration.
 - Treat vault keys, passwords, recovery phrases, pairing SAS values, and recovery QR images as
   secrets. Never print or commit them, use real values in tests, or include them in fixtures or logs;
@@ -122,7 +145,9 @@ performance-sensitive changes; report measured results in the handoff.
 - Do not run sync, migration, pairing, recovery, revocation, or remote deletion against a user's real
   vault or production S3 bucket for verification. Use temporary directories and the in-memory/test
   object stores already used by the core tests. The ignored `sync_s3_e2ee_live` test is opt-in and
-  must target an isolated non-production bucket.
+  must target an isolated non-production bucket. The ignored `credential_manager_round_trip` unit
+  test is opt-in for the same reason: it writes and deletes a throwaway entry in the signed-in
+  user's Windows Credential Manager.
 - E2EE does not encrypt the local vault or SQLite index. Plaintext-backup acknowledgement only
   records the user's confirmation; it does not delete remote data.
 - Filesystem deletion, sync, and external-change handling can affect user data. Preserve the existing

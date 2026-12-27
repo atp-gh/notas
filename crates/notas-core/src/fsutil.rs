@@ -39,7 +39,7 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
         }
-        fs::rename(&temp, path)?;
+        replace_file(&temp, path)?;
         if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -49,4 +49,97 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Replace `to` with `from`.
+#[cfg(not(windows))]
+pub(crate) fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// Replace `to` with `from`, retrying while another process still holds one of the files open.
+///
+/// Antivirus scanners, search indexers, and sync clients briefly open freshly written files or
+/// the destination without sharing deletion, which makes the rename fail until they close it.
+/// Only the Win32 errors such holders produce are retried, and the bounded backoff keeps a
+/// permanently blocked file from stalling the caller for more than about a second.
+#[cfg(windows)]
+pub(crate) fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::thread::sleep;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    const ATTEMPTS: u32 = 10;
+    const FIRST_DELAY: Duration = Duration::from_millis(10);
+    const MAX_DELAY: Duration = Duration::from_millis(200);
+    /// Win32 errors reported while another process holds a file without sharing deletion.
+    const BUSY_ERRORS: [i32; 3] = [
+        ERROR_SHARING_VIOLATION as i32,
+        ERROR_LOCK_VIOLATION as i32,
+        ERROR_ACCESS_DENIED as i32,
+    ];
+
+    let mut attempt = 0;
+    let mut delay = FIRST_DELAY;
+    loop {
+        attempt += 1;
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < ATTEMPTS
+                    && BUSY_ERRORS.contains(&error.raw_os_error().unwrap_or_default()) =>
+            {
+                sleep(delay);
+                delay = (delay * 2).min(MAX_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_creates_parents_and_replaces_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/state.json");
+        write_atomic_file(&path, b"first", None).unwrap();
+        write_atomic_file(&path, b"second", None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(fs::read_dir(dir.path().join("nested")).unwrap().count(), 1);
+    }
+
+    /// A reader that does not share deletion blocks replacement the way antivirus scanners and
+    /// sync clients do; the write must wait for it instead of failing.
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_waits_for_a_reader_that_blocks_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::thread::{sleep, spawn};
+        use std::time::Duration;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_atomic_file(&path, b"first", None).unwrap();
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let target = path.clone();
+        let writer = spawn(move || write_atomic_file(&target, b"second", None));
+        sleep(Duration::from_millis(300));
+        assert!(
+            !writer.is_finished(),
+            "replacement must wait for the reader"
+        );
+        drop(blocker);
+        writer.join().unwrap().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+    }
 }

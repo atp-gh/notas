@@ -313,7 +313,10 @@ pub fn atomic_write_bytes(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
         .to_path_buf();
     fs::create_dir_all(&parent).map_err(|error| io_error(&parent, error))?;
 
-    // Permissions of an existing note are preserved across rewrites.
+    // Permissions of an existing note are preserved across rewrites. On Windows the only file
+    // permission is the read-only attribute; copying it onto the temporary file would both make
+    // the replacement fail and leave the temporary file undeletable.
+    #[cfg(not(windows))]
     let existing_permissions = fs::metadata(&target).ok().map(|meta| meta.permissions());
 
     let temp = parent.join(format!(".notas-tmp-{}", Uuid::now_v7()));
@@ -326,10 +329,11 @@ pub fn atomic_write_bytes(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)
             .map_err(|error| io_error(&temp, error))?;
         file.sync_all().map_err(|error| io_error(&temp, error))?;
+        #[cfg(not(windows))]
         if let Some(permissions) = existing_permissions {
             fs::set_permissions(&temp, permissions).map_err(|error| io_error(&temp, error))?;
         }
-        fs::rename(&temp, &target).map_err(|error| io_error(&target, error))?;
+        crate::fsutil::replace_file(&temp, &target).map_err(|error| io_error(&target, error))?;
         if let Ok(dir) = File::open(&parent) {
             let _ = dir.sync_all();
         }
@@ -842,6 +846,29 @@ mod tests {
         }
         // No temp files are left behind.
         let leftovers: Vec<_> = fs::read_dir(dir.path().join("folder"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".notas-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    /// Windows cannot replace a read-only file by renaming over it, and the temporary file must
+    /// not inherit the attribute that would make it undeletable.
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_of_a_read_only_note_fails_without_leaving_a_temp_file() {
+        let dir = setup();
+        let rel = "readonly.md";
+        atomic_write_note(dir.path(), rel, "locked\n").unwrap();
+        let mut permissions = fs::metadata(dir.path().join(rel)).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(dir.path().join(rel), permissions).unwrap();
+
+        assert!(atomic_write_note(dir.path(), rel, "edited\n").is_err());
+
+        assert_eq!(read_note(dir.path(), rel).unwrap(), "locked\n");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
             .filter(|name| name.starts_with(".notas-tmp-"))

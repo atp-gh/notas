@@ -1,4 +1,4 @@
-//! Configuration, XDG paths, and environment overrides.
+//! Configuration, platform directories, and environment overrides.
 
 use std::env;
 use std::fs;
@@ -135,7 +135,8 @@ impl S3Config {
     }
 }
 
-/// Application configuration stored in `$XDG_CONFIG_HOME/notas/config.toml`.
+/// Application configuration stored in the platform's configuration directory:
+/// `$XDG_CONFIG_HOME/notas/config.toml` on Linux and `%APPDATA%\notas\config.toml` on Windows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -177,7 +178,8 @@ pub enum ConfigError {
     InvalidEnv { name: &'static str, value: String },
 }
 
-/// Resolved XDG directories for Notas.
+/// Resolved per-user directories for Notas: XDG directories on Linux and AppData directories on
+/// Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
@@ -186,9 +188,28 @@ pub struct AppPaths {
 
 impl AppPaths {
     /// Discover standard XDG paths. Relative XDG variables are ignored per the XDG spec.
+    #[cfg(not(windows))]
     pub fn discover() -> Result<Self> {
         let config_dir = xdg_app_dir("XDG_CONFIG_HOME", ".config")?;
         let data_dir = xdg_app_dir("XDG_DATA_HOME", ".local/share")?;
+        Ok(Self {
+            config_dir,
+            data_dir,
+        })
+    }
+
+    /// Discover `%APPDATA%\notas` for configuration and `%LOCALAPPDATA%\notas` for data.
+    ///
+    /// The search index and sync state are machine-local, so they stay out of the roaming part
+    /// of the profile.
+    #[cfg(windows)]
+    pub fn discover() -> Result<Self> {
+        let config_dir = dirs::config_dir()
+            .context("the Roaming AppData folder is unavailable")?
+            .join("notas");
+        let data_dir = dirs::data_local_dir()
+            .context("the Local AppData folder is unavailable")?
+            .join("notas");
         Ok(Self {
             config_dir,
             data_dir,
@@ -232,6 +253,7 @@ impl AppPaths {
     }
 }
 
+#[cfg(not(windows))]
 fn xdg_app_dir(variable: &str, home_fallback: &str) -> Result<PathBuf> {
     if let Some(value) = env::var_os(variable) {
         let path = PathBuf::from(value);
@@ -413,6 +435,15 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn discovered_paths_are_absolute_application_directories() {
+        let paths = AppPaths::discover().unwrap();
+        assert!(paths.config_dir.is_absolute());
+        assert!(paths.config_dir.ends_with("notas"));
+        assert!(paths.data_dir.is_absolute());
+        assert!(paths.data_dir.ends_with("notas"));
     }
 
     #[test]

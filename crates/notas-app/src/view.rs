@@ -155,6 +155,7 @@ fn resolve_image_source(uri: &SharedUri, vault_root: &Path, note_dir: &Path) -> 
     ImageSource::from(uri.clone())
 }
 
+#[cfg(not(windows))]
 fn reveal_in_file_manager(path: &Path) {
     let target = if path.is_dir() {
         path.to_path_buf()
@@ -164,6 +165,17 @@ fn reveal_in_file_manager(path: &Path) {
             .unwrap_or_else(|| path.to_path_buf())
     };
     let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+}
+
+/// Open File Explorer with `path` selected. Explorer rejects the verbatim `\\?\` prefix that
+/// canonicalization produces, so the path is simplified first.
+#[cfg(windows)]
+fn reveal_in_file_manager(path: &Path) {
+    let target = dunce::simplified(path);
+    let _ = std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(target)
+        .spawn();
 }
 
 fn marked_text(text: &MarkedText, cx: &gpui_kit::App) -> StyledText {

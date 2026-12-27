@@ -1,5 +1,7 @@
-//! Local vault-secret storage using Secret Service or an encrypted password file.
+//! Local vault-secret storage using the operating system credential store or an encrypted
+//! password file.
 
+#[cfg(any(target_os = "linux", test, feature = "test-util"))]
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -45,8 +47,14 @@ const MAX_ARGON2_P_COST: u32 = 16;
 const SALT_LEN: usize = 16;
 const FILE_PAYLOAD_AAD_DOMAIN: &[u8] = b"notas/keystore/file-payload-aad/v1";
 const FILE_WRAP_AAD_DOMAIN: &[u8] = b"notas/keystore/file-wrap-aad/v1";
+#[cfg(target_os = "linux")]
 const SECRET_SERVICE_APPLICATION: &str = "notas";
+#[cfg(target_os = "linux")]
 const SECRET_SERVICE_CONTENT_TYPE: &str = "application/octet-stream";
+#[cfg(target_os = "windows")]
+const CREDENTIAL_TARGET_PREFIX: &str = "notas/";
+#[cfg(target_os = "windows")]
+const CREDENTIAL_COMMENT: &str = "Notas vault credentials";
 
 /// Owns all key material and non-secret pairing data needed to unlock one vault.
 ///
@@ -169,9 +177,11 @@ pub trait Keystore: Send + Sync {
 /// Construction probes the service explicitly. Applications that want the encrypted-file fallback
 /// should construct [`PasswordKeystore`] themselves after handling the returned error; this type
 /// never falls back silently and never writes a plaintext file.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct SecretServiceKeystore;
 
+#[cfg(target_os = "linux")]
 impl SecretServiceKeystore {
     /// Connects with an encrypted Diffie-Hellman Secret Service session.
     ///
@@ -197,6 +207,7 @@ impl SecretServiceKeystore {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Keystore for SecretServiceKeystore {
     fn load(&self, vault_id: &str) -> Result<Option<VaultSecrets>, SyncError> {
         let service = Self::service()?;
@@ -234,6 +245,221 @@ impl Keystore for SecretServiceKeystore {
             )
             .map_err(map_secret_service_error)?;
         Ok(())
+    }
+}
+
+/// Windows Credential Manager storage for the signed-in user.
+///
+/// Each vault is one generic credential named `notas/<vault-id>`. Windows protects the blob with
+/// DPAPI for the current user and keeps it on this machine only. Construction probes the
+/// credential service without reading or writing entries. Applications that want the
+/// encrypted-file fallback should construct [`PasswordKeystore`] themselves after handling the
+/// returned error; this type never falls back silently and never writes a plaintext file.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub struct CredentialManagerKeystore;
+
+#[cfg(target_os = "windows")]
+impl CredentialManagerKeystore {
+    /// Connects to the Credential Manager of the current logon session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError::SystemKeystoreUnavailable`] if the Credential Manager service cannot
+    /// be reached.
+    pub fn connect() -> Result<Self, SyncError> {
+        platform_credentials::probe(CREDENTIAL_TARGET_PREFIX).map(|_| Self)
+    }
+
+    fn target(vault_id: &str) -> String {
+        format!("{CREDENTIAL_TARGET_PREFIX}{vault_id}")
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Keystore for CredentialManagerKeystore {
+    fn load(&self, vault_id: &str) -> Result<Option<VaultSecrets>, SyncError> {
+        let Some(bytes) = platform_credentials::read(&Self::target(vault_id))? else {
+            return Ok(None);
+        };
+        let secrets = deserialize_secrets(&bytes[..])?;
+        if secrets.context.vault_id != vault_id {
+            return Err(SyncError::CryptoContextMismatch);
+        }
+        Ok(Some(secrets))
+    }
+
+    fn save(&self, secrets: &VaultSecrets) -> Result<(), SyncError> {
+        let plaintext = serialize_secrets(secrets)?;
+        platform_credentials::write(
+            &Self::target(&secrets.context.vault_id),
+            &secrets.device_identity().alias,
+            &plaintext,
+        )
+    }
+}
+
+/// Generic-credential access for Windows Credential Manager.
+///
+/// Every entry is one vault, so the store never needs to enumerate secrets to find one, and
+/// writing an existing target replaces it instead of accumulating stale copies.
+#[cfg(target_os = "windows")]
+mod platform_credentials {
+    use std::io;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
+        CredEnumerateW, CredFree, CredReadW, CredWriteW,
+    };
+    use zeroize::Zeroizing;
+
+    #[cfg(test)]
+    use windows_sys::Win32::Security::Credentials::CredDeleteW;
+
+    use super::SyncError;
+
+    /// NUL-terminated UTF-16 copy of `text` for the wide credential APIs.
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// Last error set by a credential function that has just returned zero.
+    ///
+    /// # Safety
+    ///
+    /// Call immediately after the failing function, before any other Win32 call.
+    unsafe fn last_error() -> u32 {
+        unsafe { GetLastError() }
+    }
+
+    fn unavailable(action: &str, code: u32) -> SyncError {
+        let reason = io::Error::from_raw_os_error(code as i32);
+        SyncError::SystemKeystoreUnavailable(format!(
+            "Windows Credential Manager could not {action}: {reason}"
+        ))
+    }
+
+    /// Enumerates the credentials whose target starts with `prefix` and releases the result at
+    /// once. Returns the number of matches, or the Win32 error code on failure. The filter API
+    /// compares a prefix only when the filter ends in a wildcard.
+    fn enumerate(prefix: &str) -> Result<u32, u32> {
+        let filter = wide(&format!("{prefix}*"));
+        let mut count = 0u32;
+        let mut credentials: *mut *mut CREDENTIALW = null_mut();
+        // SAFETY: `filter` is NUL-terminated and both out-pointers are valid for the call.
+        let status = unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut credentials) };
+        if status == 0 {
+            // SAFETY: called immediately after the failed call above.
+            return Err(unsafe { last_error() });
+        }
+        if !credentials.is_null() {
+            // SAFETY: the buffer was allocated by the credential manager and CredFree is its release.
+            unsafe { CredFree(credentials.cast()) };
+        }
+        Ok(count)
+    }
+
+    /// Whether the Credential Manager service answers this logon session.
+    pub(super) fn probe(prefix: &str) -> Result<(), SyncError> {
+        match enumerate(prefix) {
+            Ok(_) => Ok(()),
+            // A prefix without matches fails with ERROR_NOT_FOUND, which still proves the
+            // service answered.
+            Err(ERROR_NOT_FOUND) => Ok(()),
+            Err(code) => Err(unavailable("enumerate credentials", code)),
+        }
+    }
+
+    /// Reads the blob stored under `target`, or `None` when no entry exists.
+    pub(super) fn read(target: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SyncError> {
+        let name = wide(target);
+        let mut credential: *mut CREDENTIALW = null_mut();
+        // SAFETY: `name` is NUL-terminated and `credential` is a valid out-pointer.
+        let status = unsafe { CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
+        if status == 0 {
+            // SAFETY: called immediately after the failed call above.
+            let code = unsafe { last_error() };
+            return if code == ERROR_NOT_FOUND {
+                Ok(None)
+            } else {
+                Err(unavailable("read the vault credential", code))
+            };
+        }
+        // SAFETY: on success `credential` points at a credential manager allocation that stays
+        // valid until CredFree; the blob length is read from that same allocation.
+        let bytes = unsafe {
+            let size = (*credential).CredentialBlobSize as usize;
+            let blob = (*credential).CredentialBlob;
+            if size == 0 || blob.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(blob, size).to_vec()
+            }
+        };
+        // SAFETY: `credential` was returned by the successful `CredReadW` above.
+        unsafe { CredFree(credential.cast()) };
+        Ok(Some(Zeroizing::new(bytes)))
+    }
+
+    /// Stores `bytes` under `target` for the current user on this machine, replacing any entry
+    /// stored there before.
+    pub(super) fn write(target: &str, user: &str, bytes: &[u8]) -> Result<(), SyncError> {
+        let Some(size) = u32::try_from(bytes.len())
+            .ok()
+            .filter(|size| *size <= CRED_MAX_CREDENTIAL_BLOB_SIZE)
+        else {
+            return Err(SyncError::Keystore(format!(
+                "vault credentials of {} bytes exceed the Windows credential limit of {CRED_MAX_CREDENTIAL_BLOB_SIZE} bytes",
+                bytes.len()
+            )));
+        };
+        let name = wide(target);
+        let comment = wide(super::CREDENTIAL_COMMENT);
+        let user = wide(user);
+        let credential = CREDENTIALW {
+            Flags: 0,
+            Type: CRED_TYPE_GENERIC,
+            TargetName: name.as_ptr() as *mut u16,
+            Comment: comment.as_ptr() as *mut u16,
+            LastWritten: Default::default(),
+            CredentialBlobSize: size,
+            CredentialBlob: bytes.as_ptr() as *mut u8,
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            AttributeCount: 0,
+            Attributes: null_mut(),
+            TargetAlias: null_mut(),
+            UserName: user.as_ptr() as *mut u16,
+        };
+        // SAFETY: every string member is NUL-terminated and outlives the call, and the API only
+        // reads the struct and the blob it points at.
+        let status = unsafe { CredWriteW(&credential, 0) };
+        if status == 0 {
+            // SAFETY: called immediately after the failed call above.
+            return Err(unavailable("store the vault credential", unsafe {
+                last_error()
+            }));
+        }
+        Ok(())
+    }
+
+    /// Number of credentials whose target starts with `prefix`.
+    #[cfg(test)]
+    pub(super) fn count(prefix: &str) -> Result<usize, u32> {
+        match enumerate(prefix) {
+            Ok(count) => Ok(count as usize),
+            Err(ERROR_NOT_FOUND) => Ok(0),
+            Err(code) => Err(code),
+        }
+    }
+
+    /// Deletes the entry stored under `target`; a missing entry is not an error.
+    #[cfg(test)]
+    pub(super) fn delete(target: &str) {
+        let name = wide(target);
+        // SAFETY: `name` is NUL-terminated; a missing entry only makes the call return zero.
+        unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) };
     }
 }
 
@@ -589,11 +815,12 @@ fn deserialize_secrets(bytes: &[u8]) -> Result<VaultSecrets, SyncError> {
     stored.to_secrets()
 }
 
+#[cfg(target_os = "linux")]
 fn map_secret_service_error(error: secret_service::Error) -> SyncError {
     match error {
         secret_service::Error::Locked => SyncError::KeystoreLocked,
         secret_service::Error::Unavailable => {
-            SyncError::SecretServiceUnavailable(error.to_string())
+            SyncError::SystemKeystoreUnavailable(error.to_string())
         }
         other => SyncError::Keystore(format!("secret service operation failed: {other}")),
     }
@@ -781,6 +1008,60 @@ mod tests {
         assert_eq!(
             open_manifest(&manifest, loaded.vault_key(), loaded.context()).unwrap(),
             b"memory"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn credential_blob_over_the_windows_limit_is_rejected_without_storing_it() {
+        use windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE;
+
+        let oversized = vec![0u8; CRED_MAX_CREDENTIAL_BLOB_SIZE as usize + 1];
+        let error = platform_credentials::write("notas/test", "device", &oversized).unwrap_err();
+        assert!(matches!(error, SyncError::Keystore(message) if message.contains("2560")));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "stores a throwaway entry in the signed-in user's Credential Manager"]
+    fn credential_manager_round_trip_replaces_and_deletes() {
+        let vault_id = format!("test-{}", uuid::Uuid::now_v7());
+        let target = CredentialManagerKeystore::target(&vault_id);
+        platform_credentials::delete(&target);
+
+        let store = CredentialManagerKeystore::connect().expect("Credential Manager must answer");
+        let secrets = VaultSecrets::generate(
+            CryptoContext::new(vault_id.clone(), "keyset-one", 3),
+            "device-one",
+        )
+        .unwrap();
+        assert!(store.load(&vault_id).unwrap().is_none());
+
+        let before = platform_credentials::count(CREDENTIAL_TARGET_PREFIX).unwrap();
+        store.save(&secrets).unwrap();
+        let after_save = platform_credentials::count(CREDENTIAL_TARGET_PREFIX).unwrap();
+        assert_eq!(after_save, before + 1);
+
+        // Saving again replaces the vault's entry instead of accumulating stale copies.
+        store.save(&secrets).unwrap();
+        assert_eq!(
+            platform_credentials::count(CREDENTIAL_TARGET_PREFIX).unwrap(),
+            after_save
+        );
+
+        let loaded = store
+            .load(&vault_id)
+            .unwrap()
+            .expect("saved secrets must load");
+        assert_eq!(loaded.context(), secrets.context());
+        assert_eq!(loaded.device_identity(), secrets.device_identity());
+        assert!(store.load("test-unrelated-vault").unwrap().is_none());
+
+        platform_credentials::delete(&target);
+        assert!(store.load(&vault_id).unwrap().is_none());
+        assert_eq!(
+            platform_credentials::count(CREDENTIAL_TARGET_PREFIX).unwrap(),
+            before
         );
     }
 }

@@ -268,7 +268,7 @@ fn tree_items_from_nodes(
 impl NotasApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let paths = AppPaths::discover().unwrap_or_else(|error| {
-            eprintln!("failed to resolve XDG directories: {error}");
+            eprintln!("failed to resolve application directories: {error}");
             AppPaths::new(".notas-config", ".notas-data")
         });
         Self::build(paths, true, window, cx)
@@ -679,7 +679,9 @@ impl NotasApp {
                 "committed security persistence must finish before opening another vault"
             ));
         }
-        let root = fs::canonicalize(&path)
+        // The root is shown in Settings and stored in the configuration, so it is canonicalized
+        // without the verbatim `\\?\` prefix that Windows would otherwise add.
+        let root = dunce::canonicalize(&path)
             .with_context(|| format!("vault directory does not exist: {}", path.display()))?;
         if !root.is_dir() {
             return Err(anyhow!("vault path is not a directory: {}", root.display()));
@@ -3363,7 +3365,7 @@ impl NotasApp {
             None
         } else {
             let path = PathBuf::from(vault.trim());
-            match fs::canonicalize(&path) {
+            match dunce::canonicalize(&path) {
                 Ok(canonical) if canonical.is_dir() => Some(canonical),
                 _ => {
                     push_notice(

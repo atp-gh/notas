@@ -1,5 +1,12 @@
 //! Notas desktop application entry point.
 
+// Release builds on Windows are windowed applications; debug and test builds keep a console for
+// panic output and captured test logs.
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 rust_i18n::i18n!("locales", fallback = "en-US");
 
 mod actions;

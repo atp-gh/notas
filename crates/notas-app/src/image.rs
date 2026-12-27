@@ -141,7 +141,7 @@ fn drafts_from_clipboard(item: &ClipboardItem) -> Vec<ImageDraft> {
         .unwrap_or_default()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn native_file_drafts() -> Vec<ImageDraft> {
     use clipboard_rs::{Clipboard as _, ClipboardContext, ContentFormat};
 
@@ -159,7 +159,7 @@ fn native_file_drafts() -> Vec<ImageDraft> {
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn native_file_drafts() -> Vec<ImageDraft> {
     Vec::new()
 }
@@ -730,6 +730,21 @@ mod tests {
     use gpui_kit::ClipboardString;
     use image::{ImageBuffer, Rgb};
 
+    /// `path` given as an absolute Unix path, moved onto a drive for Windows.
+    fn platform_path(path: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{path}"))
+        } else {
+            PathBuf::from(path)
+        }
+    }
+
+    fn file_url(path: &str) -> String {
+        Url::from_file_path(platform_path(path))
+            .unwrap()
+            .to_string()
+    }
+
     #[test]
     fn manual_source_parsing_accepts_urls_and_image_paths() {
         assert_eq!(
@@ -741,8 +756,8 @@ mod tests {
             Some("https://example.com/image/123")
         );
         assert_eq!(
-            local_image_path("file:///tmp/my%20image.jpg"),
-            Some(PathBuf::from("/tmp/my image.jpg"))
+            local_image_path(&file_url("/tmp/my image.jpg")),
+            Some(platform_path("/tmp/my image.jpg"))
         );
         assert_eq!(
             local_image_path("../_assets/diagram.svg"),
@@ -760,7 +775,7 @@ mod tests {
         ));
 
         let item = ClipboardItem::new_string_with_metadata(
-            "file:///tmp/a.png\nfile:///tmp/b.jpg\n".into(),
+            format!("{}\n{}\n", file_url("/tmp/a.png"), file_url("/tmp/b.jpg")),
             "text/uri-list".into(),
         );
         assert_eq!(drafts_from_clipboard(&item).len(), 2);
