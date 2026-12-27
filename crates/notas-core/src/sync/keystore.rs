@@ -187,11 +187,11 @@ impl SecretServiceKeystore {
     ///
     /// # Errors
     ///
-    /// Returns [`SyncError::SecretServiceUnavailable`] if D-Bus or a Secret Service provider is unavailable.
+    /// Returns [`SyncError::SystemKeystoreUnavailable`] if D-Bus or a Secret Service provider is unavailable.
     pub fn connect() -> Result<Self, SyncError> {
         secret_service::blocking::SecretService::connect(secret_service::EncryptionType::Dh)
             .map(|_| Self)
-            .map_err(|error| SyncError::SecretServiceUnavailable(error.to_string()))
+            .map_err(|error| SyncError::SystemKeystoreUnavailable(error.to_string()))
     }
 
     fn service() -> Result<secret_service::blocking::SecretService<'static>, SyncError> {
