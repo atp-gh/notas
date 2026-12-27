@@ -1,4 +1,7 @@
-//! Retained state and rendering for the end-to-end encryption dialog.
+//! Retained state and rendering for the Encryption page of the settings dialog.
+//!
+//! Turning encryption on is a one-way migration, so the page switch starts and cancels the setup
+//! and stays on once a vault is encrypted.
 //!
 //! Secret operations are dispatched to the sync worker. This module never stores vault keys and
 //! clears secret input values immediately after dispatch. Recovery QR images are generated once
@@ -12,6 +15,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputContentType, InputState};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight, Image,
@@ -26,6 +31,7 @@ use crate::i18n::{
     keystore_password_required, keystore_system_status, optional_password_label,
     password_fallback_note, t,
 };
+use crate::settings::setting_row;
 use crate::sync_worker::{
     DeviceSnapshot, KeystoreStatus, PairingRole, SecurityCommand, SecurityEvent,
     SecurityFailureKind, SecurityOperation, SecurityProtocol, SecurityRequest, SecuritySnapshot,
@@ -74,6 +80,10 @@ impl EventEmitter<EncryptionPanelEvent> for EncryptionPanel {}
 pub(crate) struct EncryptionPanel {
     commands: Sender<SyncCommand>,
     context: SyncContext,
+    encryption_required: bool,
+    sync_active: bool,
+    suspended: bool,
+    suggested_target: String,
     pub(crate) snapshot: SecuritySnapshot,
     pub(crate) generation: u64,
     next_operation_id: u64,
@@ -140,6 +150,10 @@ impl EncryptionPanel {
         Self {
             commands,
             context: SyncContext::default(),
+            encryption_required: false,
+            sync_active: false,
+            suspended: false,
+            suggested_target: String::new(),
             snapshot: SecuritySnapshot::default(),
             generation: 0,
             next_operation_id: 0,
@@ -193,29 +207,44 @@ impl EncryptionPanel {
     pub(crate) fn set_context(
         &mut self,
         context: SyncContext,
+        encryption_required: bool,
+        sync_active: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.context = context;
-        if self.target_prefix.read(cx).value().is_empty() {
-            let target = self
-                .context
-                .s3
-                .as_ref()
-                .map(|s3| {
-                    let prefix = s3.normalized_prefix();
-                    if prefix.is_empty() {
-                        "encrypted".to_string()
-                    } else {
-                        format!("{prefix}-encrypted")
-                    }
-                })
-                .unwrap_or_default();
-            self.target_prefix.update(cx, |input, cx| {
-                input.set_value(target, window, cx);
-            });
+        self.encryption_required = encryption_required;
+        self.sync_active = sync_active;
+        let target = self
+            .context
+            .s3
+            .as_ref()
+            .map(|s3| {
+                let prefix = s3.normalized_prefix();
+                if prefix.is_empty() {
+                    "encrypted".to_string()
+                } else {
+                    format!("{prefix}-encrypted")
+                }
+            })
+            .unwrap_or_default();
+        // Follow the source prefix until the user types a target of their own.
+        if self.target_prefix.read(cx).value().as_ref() == self.suggested_target.as_str() {
+            Self::set_value(&self.target_prefix, target.clone(), window, cx);
+            self.suggested_target = target;
         }
         cx.notify();
+    }
+
+    /// Hold every security action back while a restore owns the vault and its S3 context.
+    pub(crate) fn set_suspended(&mut self, suspended: bool, cx: &mut Context<Self>) {
+        self.suspended = suspended;
+        cx.notify();
+    }
+
+    /// Whether saving other settings now would drop a running or half-confirmed operation.
+    pub(crate) fn blocks_reconfiguration(&self) -> bool {
+        self.pending.is_some() || self.recovery_material.is_some() || self.pairing.is_some()
     }
 
     fn set_value(
@@ -241,6 +270,13 @@ impl EncryptionPanel {
 
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_secret_inputs(window, cx);
+        // Steps that have not reached the worker yet start over; dispatched ones can be resumed.
+        let resumable = self.blocks_reconfiguration() || self.has_unfinished_committed_operation();
+        if !resumable && self.flow != EncryptionFlow::Overview {
+            self.flow = EncryptionFlow::Overview;
+            self.flow_operation_id = None;
+            self.error = None;
+        }
         cx.notify();
     }
 
@@ -722,25 +758,98 @@ impl EncryptionPanel {
     }
 
     fn any_loading(&self) -> bool {
-        self.pending.is_some()
+        self.suspended || self.pending.is_some()
     }
 
+    fn setting_up(&self) -> bool {
+        matches!(
+            self.flow,
+            EncryptionFlow::PrepareMigration
+                | EncryptionFlow::ConfirmMigration
+                | EncryptionFlow::MigrationCredentialRetry
+                | EncryptionFlow::MigrationSettingsRetry
+        )
+    }
+
+    fn set_encryption_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.flow {
+            EncryptionFlow::Overview if enabled => {
+                self.show(EncryptionFlow::PrepareMigration, window, cx);
+            }
+            EncryptionFlow::PrepareMigration if !enabled => {
+                self.clear_secret_inputs(window, cx);
+                self.show(EncryptionFlow::Overview, window, cx);
+            }
+            EncryptionFlow::ConfirmMigration if !enabled => {
+                self.send_current(SecurityCommand::CancelMigration, window, cx);
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    fn render_switch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let encrypted = self.snapshot.protocol == SecurityProtocol::Encrypted;
+        let required = encrypted || self.encryption_required;
+        let note = if required {
+            t("encryption.enabled_body")
+        } else {
+            t("encryption.enable_body")
+        };
+        let can_toggle = !required
+            && self.snapshot.protocol == SecurityProtocol::Legacy
+            && matches!(
+                self.flow,
+                EncryptionFlow::Overview
+                    | EncryptionFlow::PrepareMigration
+                    | EncryptionFlow::ConfirmMigration
+            );
+        setting_row(
+            t("encryption.enable"),
+            note,
+            Switch::new("encryption-enabled")
+                .checked(required || self.setting_up())
+                .accessibility_label(t("encryption.enable"))
+                .disabled(!can_toggle || self.any_loading())
+                .on_change(cx.listener(|this, enabled, window, cx| {
+                    this.set_encryption_enabled(*enabled, window, cx);
+                })),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// The vault's current protection, shown while no step is open so that a step's own buttons
+    /// stay in view.
     fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.any_loading();
+        let encrypted = self.snapshot.protocol == SecurityProtocol::Encrypted;
+        let unlocked = encrypted && self.snapshot.lock_state == VaultLockState::Unlocked;
         let (title, body) = match self.snapshot.protocol {
             SecurityProtocol::Disabled => (
                 t("encryption.status_disabled"),
-                t("encryption.disabled_body"),
+                if self.sync_active {
+                    t("encryption.unavailable_body")
+                } else if self.encryption_required {
+                    t("encryption.required_body")
+                } else {
+                    t("encryption.disabled_body")
+                },
             ),
             SecurityProtocol::Legacy => {
                 (t("encryption.status_legacy"), t("encryption.legacy_body"))
             }
-            SecurityProtocol::Encrypted => match self.snapshot.lock_state {
-                VaultLockState::Unlocked => (
-                    t("encryption.status_unlocked"),
-                    t("encryption.unlocked_body"),
-                ),
-                _ => (t("encryption.status_locked"), t("encryption.locked_body")),
-            },
+            SecurityProtocol::Encrypted if unlocked => (
+                t("encryption.status_unlocked"),
+                t("encryption.unlocked_body"),
+            ),
+            SecurityProtocol::Encrypted => {
+                (t("encryption.status_locked"), t("encryption.locked_body"))
+            }
         };
         let keystore = match self.snapshot.keystore {
             KeystoreStatus::None => None,
@@ -750,18 +859,52 @@ impl EncryptionPanel {
         };
         v_flex()
             .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(body),
-            )
+            .child(setting_row(
+                title,
+                body,
+                h_flex()
+                    .gap_2()
+                    .when(
+                        self.snapshot.protocol != SecurityProtocol::Disabled,
+                        |element| {
+                            element.child(
+                                Button::new("encryption-refresh")
+                                    .label(t("encryption.refresh_status"))
+                                    .ghost()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.begin(SecurityCommand::RefreshSnapshot, window, cx);
+                                    })),
+                            )
+                        },
+                    )
+                    .when(unlocked, |element| {
+                        element.child(
+                            Button::new("encryption-lock")
+                                .label(t("encryption.lock"))
+                                .outline()
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.begin(SecurityCommand::Lock, window, cx);
+                                })),
+                        )
+                    })
+                    .when(
+                        encrypted && !unlocked && self.snapshot.can_unlock,
+                        |element| {
+                            element.child(
+                                Button::new("encryption-show-unlock")
+                                    .label(t("encryption.unlock"))
+                                    .outline()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show(EncryptionFlow::Unlock, window, cx);
+                                    })),
+                            )
+                        },
+                    ),
+                cx,
+            ))
             .when_some(keystore, |element, text| {
                 element.child(
                     div()
@@ -773,6 +916,27 @@ impl EncryptionPanel {
             .into_any_element()
     }
 
+    /// One management task: its explanation, and the button that opens its steps on this page.
+    fn render_task(
+        &self,
+        title: SharedString,
+        body: SharedString,
+        button: Button,
+        flow: EncryptionFlow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        setting_row(
+            title,
+            body,
+            button
+                .outline()
+                .disabled(self.any_loading())
+                .on_click(cx.listener(move |this, _, window, cx| this.show(flow, window, cx))),
+            cx,
+        )
+        .into_any_element()
+    }
+
     fn render_backup(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(prefix) = self.snapshot.plaintext_backup_prefix.as_ref() else {
             return div().into_any_element();
@@ -780,6 +944,7 @@ impl EncryptionPanel {
         let warning = crate::i18n::plaintext_backup_warning(prefix);
         v_flex()
             .gap_2()
+            .items_start()
             .child(Alert::warning("encryption-backup-warning", warning))
             .child(
                 div()
@@ -812,12 +977,12 @@ impl EncryptionPanel {
     fn render_overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let encrypted = self.snapshot.protocol == SecurityProtocol::Encrypted;
         let unlocked = self.snapshot.lock_state == VaultLockState::Unlocked;
-        let legacy = self.snapshot.protocol == SecurityProtocol::Legacy;
-        let busy = self.any_loading();
-        v_flex()
-            .gap_4()
-            .when_some(self.context_retry.clone(), |element, context| {
-                element
+        let mut sections = Vec::new();
+        if let Some(context) = self.context_retry.clone() {
+            sections.push(
+                v_flex()
+                    .gap_2()
+                    .items_start()
                     .child(Alert::warning(
                         "encryption-context-retry",
                         t("encryption.context_retry_body"),
@@ -833,137 +998,69 @@ impl EncryptionPanel {
                                 this.error = None;
                             })),
                     )
-            })
-            .when(legacy, |element| {
-                element.child(
-                    Button::new("encryption-prepare-migration")
-                        .label(t("encryption.prepare_migration"))
-                        .primary()
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show(EncryptionFlow::PrepareMigration, window, cx);
-                        })),
-                )
-            })
-            .when(
-                self.snapshot.protocol != SecurityProtocol::Disabled,
-                |element| {
-                    element.child(
-                        Button::new("encryption-refresh")
-                            .label(t("encryption.refresh_status"))
-                            .ghost()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.begin(SecurityCommand::RefreshSnapshot, window, cx);
-                            })),
-                    )
-                },
-            )
-            .when(encrypted && !unlocked, |element| {
-                element
-                    .when(self.snapshot.can_unlock, |element| {
-                        element.child(
-                            Button::new("encryption-show-unlock")
-                                .label(t("encryption.unlock"))
-                                .primary()
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show(EncryptionFlow::Unlock, window, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("encryption-show-new-pairing")
-                            .label(t("encryption.pair_this_device"))
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show(EncryptionFlow::PairNewDevice, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("encryption-show-recovery-reset")
-                            .label(t("encryption.recovery_reset"))
-                            .danger()
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show(EncryptionFlow::RecoveryReset, window, cx);
-                            })),
-                    )
-            })
-            .when(encrypted && unlocked, |element| {
-                element
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                Button::new("encryption-lock")
-                                    .label(t("encryption.lock"))
-                                    .outline()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.begin(SecurityCommand::Lock, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("encryption-show-existing-pairing")
-                                    .label(t("encryption.approve_new_device"))
-                                    .outline()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show(EncryptionFlow::PairExistingDevice, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("encryption-show-recovery-replacement")
-                                    .label(t("encryption.replace_recovery"))
-                                    .outline()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show(
-                                            EncryptionFlow::PrepareRecoveryReplacement,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .when(
-                                self.snapshot.keystore == KeystoreStatus::PasswordFile,
-                                |element| {
-                                    element.child(
-                                        Button::new("encryption-show-change-password")
-                                            .label(t("encryption.change_password"))
-                                            .outline()
-                                            .disabled(busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.show(
-                                                    EncryptionFlow::ChangePassword,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                },
-                            ),
-                    )
-                    .child(self.render_devices(cx))
-                    .child(
-                        Button::new("encryption-show-recovery-reset")
-                            .label(t("encryption.recovery_reset"))
-                            .danger()
-                            .outline()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show(EncryptionFlow::RecoveryReset, window, cx);
-                            })),
-                    )
-            })
-            .child(self.render_backup(cx))
-            .when_some(self.migration_retry.clone(), |element, target| {
-                element.child(self.render_migration_retry(target, cx))
-            })
+                    .into_any_element(),
+            );
+        }
+        if self.snapshot.plaintext_backup_prefix.is_some() {
+            sections.push(self.render_backup(cx));
+        }
+        if encrypted {
+            if unlocked {
+                sections.push(self.render_devices(cx));
+                sections.push(
+                    self.render_task(
+                        t("encryption.replace_recovery"),
+                        t("encryption.replace_recovery_body"),
+                        Button::new("encryption-show-recovery-replacement")
+                            .label(t("encryption.replace_recovery_action")),
+                        EncryptionFlow::PrepareRecoveryReplacement,
+                        cx,
+                    ),
+                );
+                if self.snapshot.keystore == KeystoreStatus::PasswordFile {
+                    sections.push(
+                        self.render_task(
+                            t("encryption.change_password"),
+                            t("encryption.change_password_body"),
+                            Button::new("encryption-show-change-password")
+                                .label(t("encryption.change_password_action")),
+                            EncryptionFlow::ChangePassword,
+                            cx,
+                        ),
+                    );
+                }
+            } else {
+                sections.push(self.render_task(
+                    t("encryption.pair_this_device"),
+                    t("encryption.new_pairing_start_body"),
+                    Button::new("encryption-show-new-pairing").label(t("encryption.pair_action")),
+                    EncryptionFlow::PairNewDevice,
+                    cx,
+                ));
+            }
+            sections.push(
+                self.render_task(
+                    t("encryption.recovery_reset"),
+                    t("encryption.recovery_reset_body"),
+                    Button::new("encryption-show-recovery-reset")
+                        .label(t("encryption.recovery_reset_action"))
+                        .danger(),
+                    EncryptionFlow::RecoveryReset,
+                    cx,
+                ),
+            );
+        }
+        if let Some(target) = self.migration_retry.clone() {
+            sections.push(self.render_migration_retry(target, cx));
+        }
+        v_flex()
+            .gap_4()
+            .children(sections.into_iter().enumerate().map(|(ix, section)| {
+                v_flex()
+                    .gap_4()
+                    .when(ix > 0, |element| element.child(Separator::horizontal()))
+                    .child(section)
+            }))
             .into_any_element()
     }
 
@@ -988,12 +1085,18 @@ impl EncryptionPanel {
         }
         v_flex()
             .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t("encryption.devices")),
-            )
+            .child(setting_row(
+                t("encryption.devices"),
+                t("encryption.devices_note"),
+                Button::new("encryption-show-existing-pairing")
+                    .label(t("encryption.approve_new_device_action"))
+                    .outline()
+                    .disabled(self.any_loading())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show(EncryptionFlow::PairExistingDevice, window, cx);
+                    })),
+                cx,
+            ))
             .child(rows)
             .into_any_element()
     }
@@ -1266,6 +1369,7 @@ impl EncryptionPanel {
             .unwrap_or_default();
         v_flex()
             .gap_2()
+            .items_start()
             .child(Alert::warning(
                 "encryption-migration-retry",
                 crate::i18n::migration_settings_retry(&target),
@@ -1867,16 +1971,29 @@ impl Render for EncryptionPanel {
             EncryptionFlow::RecoveryReset => self.render_recovery_reset(cx),
             EncryptionFlow::ChangePassword => self.render_change_password(cx),
         };
+        // A plaintext or unconfigured vault has nothing to manage below its status.
+        let show_content = self.flow != EncryptionFlow::Overview
+            || self.snapshot.protocol == SecurityProtocol::Encrypted
+            || self.snapshot.plaintext_backup_prefix.is_some()
+            || self.migration_retry.is_some()
+            || self.context_retry.is_some();
         v_flex()
             .w_full()
             .gap_4()
-            .child(self.render_status(cx))
+            .child(self.render_switch(cx))
+            .when(self.flow == EncryptionFlow::Overview, |element| {
+                element
+                    .child(Separator::horizontal())
+                    .child(self.render_status(cx))
+            })
             .when_some(self.error.clone(), |element, error| {
                 element.child(Alert::error("encryption-operation-error", error))
             })
             .when_some(self.notice.clone(), |element, notice| {
                 element.child(Alert::info("encryption-operation-notice", notice))
             })
-            .child(content)
+            .when(show_content, |element| {
+                element.child(Separator::horizontal()).child(content)
+            })
     }
 }

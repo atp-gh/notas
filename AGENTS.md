@@ -26,7 +26,7 @@ Notas is a local-first Markdown notes desktop application for Linux and Windows,
   - `src/search.rs`: unified title/full-text search scopes and result palette rows.
   - `src/index_worker.rs`: background index thread and channel events.
   - `src/sync_worker.rs`: dedicated sync/security thread, Tokio runtime, and channel events.
-  - `src/encryption.rs`: encryption unlock, migration, pairing, recovery, and device-management UI.
+  - `src/encryption.rs`: Encryption settings page: enable switch, unlock, migration, pairing, recovery, and device management.
   - `src/mermaid_engine.rs`: Mermaid source to checked SVG through `merman`; no GPUI state, file, or network access.
   - `src/mermaid.rs`: Mermaid preview plugin, per-note diagram state, and image cache.
   - `src/mermaid_viewer.rs`: zoom and pan dialog for one diagram.

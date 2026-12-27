@@ -24,9 +24,8 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, ResizableState, Theme, ThemeMode, WindowExt as _, v_flex,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, ListOffset,
-    ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, div, px, rems,
+    AppContext as _, Context, Entity, FocusHandle, ListOffset, ParentElement as _, Pixels,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use notas_core::config::{self, AppPaths, Config, Language, ThemePreference};
 use notas_core::index::SearchHit;
@@ -169,7 +168,6 @@ pub(crate) struct NotasApp {
     pub(crate) settings_form: Option<Entity<SettingsForm>>,
     pub(crate) settings_dialog_id: Option<DialogId>,
     pub(crate) encryption_panel: Entity<EncryptionPanel>,
-    pub(crate) encryption_dialog_id: Option<DialogId>,
     pub(crate) plaintext_backup_acknowledged: bool,
     pub(crate) migration_config_pending: Option<SyncContext>,
 
@@ -469,7 +467,6 @@ impl NotasApp {
             settings_form: None,
             settings_dialog_id: None,
             encryption_panel,
-            encryption_dialog_id: None,
             plaintext_backup_acknowledged: false,
             migration_config_pending: None,
             #[cfg(test)]
@@ -2314,7 +2311,7 @@ impl NotasApp {
             self.sync_status,
             SyncStatus::Locked | SyncStatus::Pairing | SyncStatus::Migrating
         ) {
-            self.open_encryption(None, window, cx);
+            self.open_encryption(window, cx);
         } else if self.last_sync_report.is_some() {
             self.open_sync_report(window, cx);
         } else {
@@ -2562,7 +2559,7 @@ impl NotasApp {
                 self.handle_restore_succeeded(*context, report, synced_at, window, cx);
             }
             SyncEvent::RestoreFailed { message } => {
-                self.restore_in_flight = false;
+                self.set_restore_in_flight(false, cx);
                 push_notice(
                     window,
                     cx,
@@ -2752,6 +2749,7 @@ impl NotasApp {
             return;
         }
         self.config = new_config;
+        self.adopt_config_in_settings(window, cx);
         let panel = self.encryption_panel.clone();
         panel.update(cx, |panel, cx| panel.set_migration_retry(None, cx));
 
@@ -2846,6 +2844,7 @@ impl NotasApp {
             return;
         }
         self.config = new_config;
+        self.adopt_config_in_settings(window, cx);
         let panel = self.encryption_panel.clone();
         panel.update(cx, |panel, cx| panel.set_context_retry(None, cx));
         if let Err(error) = self.open_vault(root, window, cx) {
@@ -2861,18 +2860,6 @@ impl NotasApp {
         }
         let panel = self.encryption_panel.clone();
         panel.update(cx, |panel, cx| panel.set_context_retry(None, cx));
-    }
-
-    fn configured_security_context(&self) -> SyncContext {
-        let mut context = self.sync_context();
-        if context.vault_root.is_none()
-            && let Some(root) = self.config.vault.as_ref()
-        {
-            context.vault_root = Some(root.clone());
-            context.state_path = Some(self.paths.vault_sync_state_path(root));
-            context.keystore_path = Some(self.paths.vault_keystore_path(root));
-        }
-        context
     }
 
     fn security_context_from_form(&self, form: &SettingsForm, cx: &gpui_kit::App) -> SyncContext {
@@ -2900,69 +2887,68 @@ impl NotasApp {
         }
     }
 
-    pub(crate) fn open_encryption(
+    /// Show the Encryption settings page, opening the settings dialog when needed.
+    pub(crate) fn open_encryption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_dialog_id.is_some()
+            && let Some(form) = self.settings_form.clone()
+        {
+            self.show_settings_page(&form, SettingsPage::Encryption, window, cx);
+        } else {
+            self.open_settings(SettingsPage::Encryption, window, cx);
+        }
+    }
+
+    pub(crate) fn show_settings_page(
         &mut self,
-        form: Option<Entity<SettingsForm>>,
+        form: &Entity<SettingsForm>,
+        page: SettingsPage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let context = form
-            .as_ref()
-            .map(|form| self.security_context_from_form(form.read(cx), cx))
-            .unwrap_or_else(|| self.configured_security_context());
+        if page == SettingsPage::Encryption {
+            self.refresh_encryption_context(form, window, cx);
+        } else {
+            self.clear_encryption_inputs(window, cx);
+        }
+        form.update(cx, |form, cx| form.show_page(page, cx));
+    }
+
+    /// Security operations started from the settings use the form's values, saved or not.
+    fn refresh_encryption_context(
+        &mut self,
+        form: &Entity<SettingsForm>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let context = self.security_context_from_form(form.read(cx), cx);
+        let required = self.config.s3.encryption_required;
+        let active = self.vault.is_some() && self.config.sync_active();
         let panel = self.encryption_panel.clone();
-        panel.update(cx, |panel, cx| panel.set_context(context, window, cx));
-        if self.encryption_dialog_id.is_some() {
+        panel.update(cx, |panel, cx| {
+            panel.set_context(context, required, active, window, cx);
+        });
+    }
+
+    fn clear_encryption_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.encryption_panel.clone();
+        panel.update(cx, |panel, cx| panel.close(window, cx));
+    }
+
+    /// Bring an open settings form in line with the configuration a security operation saved.
+    fn adopt_config_in_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_dialog_id.is_none() {
             return;
         }
-        let app = cx.entity().downgrade();
-        let dialog_slot = Rc::new(Cell::new(None::<DialogId>));
-        let close_slot = dialog_slot.clone();
-        let close_app = app.clone();
-        let close_panel = panel.clone();
-        let id = window.open_dialog(cx, move |dialog, _, _| {
-            let footer_panel = panel.clone();
-            let footer_app = app.clone();
-            let on_close_slot = close_slot.clone();
-            let on_close_app = close_app.clone();
-            let on_close_panel = close_panel.clone();
-            dialog
-                .title(crate::i18n::t("encryption.title"))
-                .w(px(720.))
-                .child(
-                    div()
-                        .id("encryption-dialog-scroll")
-                        .max_h(rems(30.))
-                        .overflow_y_scroll()
-                        .child(panel.clone()),
-                )
-                .footer(
-                    DialogFooter::new().child(
-                        Button::new("encryption-close")
-                            .label(crate::i18n::t("common.close"))
-                            .outline()
-                            .on_click(move |_, window, cx| {
-                                let _ = footer_app.update(cx, |app, _| {
-                                    app.encryption_dialog_id = None;
-                                });
-                                footer_panel.update(cx, |panel, cx| panel.close(window, cx));
-                                window.close_dialog(cx);
-                            }),
-                    ),
-                )
-                .on_close(move |_, window, cx| {
-                    if let Some(id) = on_close_slot.get() {
-                        let _ = on_close_app.update(cx, |app, _| {
-                            if app.encryption_dialog_id == Some(id) {
-                                app.encryption_dialog_id = None;
-                            }
-                        });
-                    }
-                    on_close_panel.update(cx, |panel, cx| panel.close(window, cx));
-                })
-        });
-        dialog_slot.set(Some(id));
-        self.encryption_dialog_id = Some(id);
+        if let Some(form) = self.settings_form.clone() {
+            form.update(cx, |form, cx| form.adopt_config(&self.config, window, cx));
+            self.refresh_encryption_context(&form, window, cx);
+        }
+    }
+
+    fn set_restore_in_flight(&mut self, restoring: bool, cx: &mut Context<Self>) {
+        self.restore_in_flight = restoring;
+        let panel = self.encryption_panel.clone();
+        panel.update(cx, |panel, cx| panel.set_suspended(restoring, cx));
     }
 
     // ---------------------------------------------------------------------
@@ -3038,7 +3024,7 @@ impl NotasApp {
             );
             return;
         }
-        self.restore_in_flight = true;
+        self.set_restore_in_flight(true, cx);
         cx.notify();
     }
 
@@ -3050,7 +3036,7 @@ impl NotasApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.restore_in_flight = false;
+        self.set_restore_in_flight(false, cx);
         let (Some(mut s3), Some(vault_root)) = (context.s3, context.vault_root) else {
             push_notice(
                 window,
@@ -3101,6 +3087,7 @@ impl NotasApp {
 
         if let Some(id) = self.settings_dialog_id.take() {
             window.close_dialog_by_id(id, cx);
+            self.clear_encryption_inputs(window, cx);
         }
         self.settings_form = None;
         self.last_sync_report = Some(report);
@@ -3133,12 +3120,15 @@ impl NotasApp {
             cx.new(|cx| SettingsForm::new(app.clone(), page, &self.config, window, cx))
         });
         self.settings_form = Some(form.clone());
+        self.show_settings_page(&form, page, window, cx);
         let app_state = cx.entity().clone();
+        let panel = self.encryption_panel.clone();
         let dialog_slot = Rc::new(Cell::new(None::<DialogId>));
         let close_slot = dialog_slot.clone();
         let close_app = app.clone();
         let id = window.open_dialog(cx, move |dialog, window, cx| {
             let restoring = app_state.read(cx).restore_in_flight;
+            let securing = panel.read(cx).blocks_reconfiguration();
             let cancel_app = app.clone();
             let save_form = form.clone();
             let save_app = app.clone();
@@ -3146,7 +3136,7 @@ impl NotasApp {
             let on_close_app = close_app.clone();
             // One height for every page, so that switching pages does not move the footer. Small
             // windows keep room for the dialog's own title, footer, and margins.
-            let height = rems(31.5)
+            let height = rems(34.)
                 .to_pixels(window.rem_size())
                 .min(window.viewport_size().height - SETTINGS_DIALOG_CHROME);
             dialog
@@ -3169,8 +3159,9 @@ impl NotasApp {
                                 .label(crate::i18n::t("common.cancel"))
                                 .outline()
                                 .on_click(move |_, window, cx| {
-                                    let _ = cancel_app.update(cx, |app, _| {
+                                    let _ = cancel_app.update(cx, |app, cx| {
                                         app.settings_dialog_id = None;
+                                        app.clear_encryption_inputs(window, cx);
                                     });
                                     window.close_dialog(cx);
                                 }),
@@ -3179,7 +3170,10 @@ impl NotasApp {
                             Button::new("settings-save")
                                 .label(crate::i18n::t("common.save"))
                                 .primary()
-                                .disabled(restoring)
+                                .disabled(restoring || securing)
+                                .when(securing, |button| {
+                                    button.tooltip(crate::i18n::t("settings.save_blocked"))
+                                })
                                 .on_click(move |_, window, cx| {
                                     let form = save_form.clone();
                                     let saved = save_app
@@ -3187,6 +3181,7 @@ impl NotasApp {
                                             let saved = app.save_settings(form, window, cx);
                                             if saved {
                                                 app.settings_dialog_id = None;
+                                                app.clear_encryption_inputs(window, cx);
                                             }
                                             saved
                                         })
@@ -3197,11 +3192,12 @@ impl NotasApp {
                                 }),
                         ),
                 )
-                .on_close(move |_, _, cx| {
+                .on_close(move |_, window, cx| {
                     if let Some(id) = on_close_slot.get() {
-                        let _ = on_close_app.update(cx, |app, _| {
+                        let _ = on_close_app.update(cx, |app, cx| {
                             if app.settings_dialog_id == Some(id) {
                                 app.settings_dialog_id = None;
+                                app.clear_encryption_inputs(window, cx);
                             }
                         });
                     }
@@ -3256,7 +3252,7 @@ impl NotasApp {
             self.sync_status,
             SyncStatus::Locked | SyncStatus::Pairing | SyncStatus::Migrating
         ) {
-            self.open_encryption(None, window, cx);
+            self.open_encryption(window, cx);
             return;
         }
         if self.pending_plan.is_some() {
@@ -3295,9 +3291,10 @@ impl NotasApp {
                     cx,
                 );
             });
+            self.show_settings_page(&form, SettingsPage::Encryption, window, cx);
             return false;
         }
-        if self.restore_in_flight {
+        if self.restore_in_flight || self.encryption_panel.read(cx).blocks_reconfiguration() {
             return false;
         }
         let SettingsValues {
@@ -3405,8 +3402,14 @@ impl NotasApp {
                 }
             }
         } else {
-            let s3_changed = old_config.s3 != self.config.s3;
-            if s3_changed || self.vault.is_some() {
+            // Reconfiguring locks an encrypted vault again, so leave a working session alone.
+            let sync_changed = old_config.s3 != self.config.s3
+                || old_config.sync_enabled != self.config.sync_enabled;
+            let working = matches!(
+                self.sync_status,
+                SyncStatus::Idle { .. } | SyncStatus::Syncing | SyncStatus::ConfirmationRequired
+            );
+            if sync_changed || (self.vault.is_some() && !working) {
                 self.reconfigure_sync(window, cx);
             }
             if !self.config.sync_active() {

@@ -192,9 +192,20 @@ fn show_settings_page(page: SettingsPage, window: &mut gpui_kit::Window, cx: &mu
 
 fn open_encryption_from_settings(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     window.click("open-settings", cx);
-    show_settings_page(SettingsPage::Security, window, cx);
-    window.click("settings-encryption", cx);
-    assert!(window.try_find("encryption-close").is_some());
+    show_settings_page(SettingsPage::Encryption, window, cx);
+    assert!(window.try_find("encryption-enabled").is_some());
+}
+
+/// Dismiss the settings and come back to the Encryption page, as a user resuming a flow would.
+fn reopen_encryption(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    cx.update_window(handle, |_, window, cx| window.click("settings-cancel", cx))
+        .unwrap();
+    settle_dialog(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        open_encryption_from_settings(window, cx);
+    })
+    .unwrap();
 }
 
 fn only_security_request(commands: &[SyncCommand]) -> &SecurityRequest {
@@ -742,18 +753,21 @@ async fn settings_pages_keep_edits_and_reveal_the_field_that_blocks_saving(
             Some("typed-bucket")
         );
         let save = window.find("settings-save").bounds();
-        show_settings_page(SettingsPage::Security, window, cx);
+        show_settings_page(SettingsPage::Encryption, window, cx);
         assert_eq!(window.find("settings-save").bounds(), save);
 
         window.click("settings-save", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-vault-input").is_some());
 
-        // Restoring needs the S3 fields that are still empty.
-        show_settings_page(SettingsPage::Security, window, cx);
+        // Restoring without a vault folder leads to the page that holds it.
+        window.click("settings-vault-input", cx);
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+        show_settings_page(SettingsPage::Sync, window, cx);
         window.click("settings-restore", cx);
         window.render_frame(cx);
-        assert!(window.try_find("settings-access-key-input").is_some());
+        assert!(window.try_find("settings-vault-input").is_some());
     })
     .unwrap();
     assert!(drain_sync_commands(cx, &app).is_empty());
@@ -2701,7 +2715,7 @@ async fn restore_adopts_context_when_startup_vault_is_missing(cx: &mut TestAppCo
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("onboarding-s3", cx);
-        show_settings_page(SettingsPage::Security, window, cx);
+        window.render_frame(cx);
         window.click("settings-restore", cx);
         window.click("settings-restore", cx);
     })
@@ -2811,7 +2825,7 @@ async fn restore_failure_preserves_form_input_and_config(cx: &mut TestAppContext
                 state.set_value("edited-bucket", window, cx);
             });
         });
-        show_settings_page(SettingsPage::Security, window, cx);
+        window.render_frame(cx);
         window.click("settings-restore", cx);
     })
     .unwrap();
@@ -2972,7 +2986,7 @@ async fn encryption_unlock_lock_clears_secrets_and_retries_errors(cx: &mut TestA
         window.click("encryption-show-unlock", cx);
         window.click("encryption-unlock-password", cx);
         window.input("discard on close", cx);
-        window.click("encryption-close", cx);
+        window.click("settings-cancel", cx);
     })
     .unwrap();
     assert!(cx.read(|cx| {
@@ -3011,7 +3025,7 @@ async fn encryption_migration_requires_saved_confirmation_and_caches_qr(cx: &mut
     );
     cx.update_window(handle, |_, window, cx| {
         open_encryption_from_settings(window, cx);
-        window.click("encryption-prepare-migration", cx);
+        window.click("encryption-enabled", cx);
         window.click("encryption-target-prefix", cx);
         window.press("secondary-a", cx);
         window.input("secure-v2", cx);
@@ -3099,16 +3113,15 @@ async fn encryption_migration_requires_saved_confirmation_and_caches_qr(cx: &mut
             save_only: true,
         },
     );
-    cx.update_window(handle, |_, window, cx| {
+    cx.update_window(handle, |_, _, cx| {
         assert_eq!(
             app.read(cx).encryption_panel.read(cx).flow,
             crate::encryption::EncryptionFlow::MigrationCredentialRetry
         );
-        window.click("encryption-close", cx);
     })
     .unwrap();
+    reopen_encryption(cx, handle);
     cx.update_window(handle, |_, window, cx| {
-        window.click("settings-encryption", cx);
         assert_eq!(
             app.read(cx).encryption_panel.read(cx).flow,
             crate::encryption::EncryptionFlow::MigrationCredentialRetry
@@ -3220,6 +3233,140 @@ async fn encryption_migration_requires_saved_confirmation_and_caches_qr(cx: &mut
         }
         _ => panic!("settings retry must only reconfigure sync, not repeat migration"),
     }
+}
+
+#[gpui_kit::test]
+async fn encryption_switch_sets_up_cancels_and_stays_on_once_encrypted(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = paths_for(&temp);
+    let vault = temp.path().join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    config::save_config(
+        &paths,
+        &Config {
+            vault: Some(vault.clone()),
+            s3: test_s3(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (handle, app) = launch(cx, paths.clone()).await;
+    drain_sync_commands(cx, &app);
+    inject_security_event(
+        cx,
+        handle,
+        &app,
+        SecurityEvent::Snapshot {
+            generation: 1,
+            snapshot: security_snapshot(SecurityProtocol::Legacy, VaultLockState::NotApplicable),
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        open_encryption_from_settings(window, cx);
+        assert_eq!(window.find("encryption-enabled").checked(), Some(false));
+        assert!(window.try_find("encryption-refresh").is_some());
+        // Turning the switch on only opens the setup; turning it off again leaves no trace.
+        window.click("encryption-enabled", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("encryption-enabled").checked(), Some(true));
+        assert!(window.try_find("encryption-start-migration").is_some());
+        window.click("encryption-enabled", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("encryption-enabled").checked(), Some(false));
+        assert!(window.try_find("encryption-start-migration").is_none());
+    })
+    .unwrap();
+    assert!(drain_sync_commands(cx, &app).is_empty());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("encryption-enabled", cx);
+        window.render_frame(cx);
+        window.click("encryption-start-migration", cx);
+    })
+    .unwrap();
+    let operation_id = only_security_request(&drain_sync_commands(cx, &app)).operation_id;
+    inject_security_event(
+        cx,
+        handle,
+        &app,
+        SecurityEvent::MigrationPrepared {
+            generation: 1,
+            operation_id,
+            target_prefix: "notas-encrypted".into(),
+            recovery_phrase: test_recovery_phrase(),
+        },
+    );
+    // Saving would drop the prepared migration, so it waits for a decision.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("settings-save", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("encryption-enabled").is_some());
+        window.click("encryption-enabled", cx);
+    })
+    .unwrap();
+    let commands = drain_sync_commands(cx, &app);
+    let request = only_security_request(&commands);
+    assert_eq!(request.operation_id, operation_id);
+    assert!(matches!(request.command, SecurityCommand::CancelMigration));
+    inject_security_event(
+        cx,
+        handle,
+        &app,
+        SecurityEvent::OperationSucceeded {
+            generation: 1,
+            operation_id,
+            operation: SecurityOperation::CancelMigration,
+            snapshot: security_snapshot(SecurityProtocol::Legacy, VaultLockState::NotApplicable),
+        },
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("encryption-enabled").checked(), Some(false));
+        window.click("encryption-enabled", cx);
+        window.render_frame(cx);
+        window.click("encryption-start-migration", cx);
+    })
+    .unwrap();
+    let operation_id = only_security_request(&drain_sync_commands(cx, &app)).operation_id;
+    inject_security_event(
+        cx,
+        handle,
+        &app,
+        SecurityEvent::MigrationCommitted {
+            generation: 1,
+            operation_id,
+            context: Box::new(SyncContext {
+                s3: Some(S3Config {
+                    prefix: "notas-encrypted".into(),
+                    ..test_s3()
+                }),
+                vault_root: Some(opened_root(&vault)),
+                state_path: Some(paths.vault_sync_state_path(&vault)),
+                keystore_path: Some(paths.vault_keystore_path(&vault)),
+                device_id: app_read(cx, &app, |state| state.device_id.clone()),
+                plaintext_backup_acknowledged: false,
+            }),
+            report: Box::new(SyncReport::default()),
+            synced_at: 100,
+            snapshot: security_snapshot(SecurityProtocol::Encrypted, VaultLockState::Unlocked),
+        },
+    );
+    drain_sync_commands(cx, &app);
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("encryption-enabled").checked(), Some(true));
+        window.click("encryption-enabled", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("encryption-enabled").checked(), Some(true));
+        // The open form follows the migrated prefix, so saving it cannot restore the old one.
+        window.click("settings-save", cx);
+    })
+    .unwrap();
+    flush(cx);
+    let saved = config::load_config(&paths).unwrap();
+    assert_eq!(saved.s3.prefix, "notas-encrypted");
+    assert!(saved.s3.encryption_required);
+    // Nothing changed since the migration, so saving must not lock the vault again.
+    assert!(drain_sync_commands(cx, &app).is_empty());
 }
 
 #[gpui_kit::test]
@@ -3354,12 +3501,8 @@ async fn encryption_new_device_pairing_adopts_context_after_sas(cx: &mut TestApp
             expires_at: 700,
         },
     );
-    cx.update_window(handle, |_, window, cx| {
-        window.click("encryption-close", cx);
-    })
-    .unwrap();
-    cx.update_window(handle, |_, window, cx| {
-        window.click("settings-encryption", cx);
+    reopen_encryption(cx, handle);
+    cx.update_window(handle, |_, _, cx| {
         assert_eq!(
             app.read(cx).encryption_panel.read(cx).flow,
             crate::encryption::EncryptionFlow::PairNewDevice
@@ -3375,12 +3518,8 @@ async fn encryption_new_device_pairing_adopts_context_after_sas(cx: &mut TestApp
             operation_id,
         },
     );
-    cx.update_window(handle, |_, window, cx| {
-        window.click("encryption-close", cx);
-    })
-    .unwrap();
-    cx.update_window(handle, |_, window, cx| {
-        window.click("settings-encryption", cx);
+    reopen_encryption(cx, handle);
+    cx.update_window(handle, |_, _, cx| {
         assert_eq!(
             app.read(cx).encryption_panel.read(cx).flow,
             crate::encryption::EncryptionFlow::PairNewDevice
@@ -3454,7 +3593,7 @@ async fn encryption_new_device_pairing_adopts_context_after_sas(cx: &mut TestApp
             state.vault.as_ref().map(|vault| &vault.root),
             Some(&opened_root(&vault))
         );
-        assert!(state.encryption_dialog_id.is_some());
+        assert!(state.settings_dialog_id.is_some());
     });
     fs::remove_file(&paths.config_dir).unwrap();
     fs::create_dir_all(&paths.config_dir).unwrap();
@@ -3467,7 +3606,7 @@ async fn encryption_new_device_pairing_adopts_context_after_sas(cx: &mut TestApp
     .unwrap();
     app_read(cx, &app, |state| {
         assert!(state.vault.is_some());
-        assert!(state.encryption_dialog_id.is_some());
+        assert!(state.settings_dialog_id.is_some());
         assert!(state.config.s3.encryption_required);
     });
     assert!(config::load_config(&paths).unwrap().s3.encryption_required);
@@ -3742,7 +3881,7 @@ async fn encryption_committed_recovery_retry_survives_close_without_rotating_aga
             save_only: true,
         },
     );
-    cx.update_window(handle, |_, window, cx| {
+    cx.update_window(handle, |_, _, cx| {
         assert_eq!(
             app.read(cx).encryption_panel.read(cx).flow,
             crate::encryption::EncryptionFlow::PersistenceRetry
@@ -3754,11 +3893,10 @@ async fn encryption_committed_recovery_retry_survives_close_without_rotating_aga
                 .recovery_material
                 .is_some()
         );
-        window.click("encryption-close", cx);
     })
     .unwrap();
+    reopen_encryption(cx, handle);
     cx.update_window(handle, |_, window, cx| {
-        window.click("settings-encryption", cx);
         assert_eq!(
             app.read(cx).encryption_panel.read(cx).flow,
             crate::encryption::EncryptionFlow::PersistenceRetry
@@ -3829,9 +3967,8 @@ async fn encryption_migration_uses_unsaved_form_context_for_prepare_and_completi
         window.click("settings-prefix-input", cx);
         window.press("secondary-a", cx);
         window.input("b-source", cx);
-        show_settings_page(SettingsPage::Security, window, cx);
-        window.click("settings-encryption", cx);
-        window.click("encryption-prepare-migration", cx);
+        show_settings_page(SettingsPage::Encryption, window, cx);
+        window.click("encryption-enabled", cx);
         window.click("encryption-target-prefix", cx);
         window.press("secondary-a", cx);
         window.input("b-target", cx);

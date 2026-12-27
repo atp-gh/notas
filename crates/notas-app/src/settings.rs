@@ -1,5 +1,5 @@
 //! Settings form shown inside the settings dialog: page navigation beside the General, Sync, and
-//! Encryption & recovery pages.
+//! Encryption pages. The Encryption page hosts the retained [`crate::encryption`] panel.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
@@ -31,17 +31,17 @@ use crate::i18n::t;
 pub(crate) enum SettingsPage {
     General,
     Sync,
-    Security,
+    Encryption,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 3] = [Self::General, Self::Sync, Self::Security];
+    const ALL: [Self; 3] = [Self::General, Self::Sync, Self::Encryption];
 
     pub(crate) fn nav_id(self) -> &'static str {
         match self {
             Self::General => "settings-nav-general",
             Self::Sync => "settings-nav-sync",
-            Self::Security => "settings-nav-security",
+            Self::Encryption => "settings-nav-encryption",
         }
     }
 
@@ -49,7 +49,7 @@ impl SettingsPage {
         match self {
             Self::General => "settings-page-general",
             Self::Sync => "settings-page-sync",
-            Self::Security => "settings-page-security",
+            Self::Encryption => "settings-page-encryption",
         }
     }
 
@@ -57,7 +57,7 @@ impl SettingsPage {
         t(match self {
             Self::General => "settings.general",
             Self::Sync => "settings.sync",
-            Self::Security => "settings.security",
+            Self::Encryption => "settings.encryption",
         })
     }
 
@@ -65,7 +65,7 @@ impl SettingsPage {
         match self {
             Self::General => IconName::Settings2,
             Self::Sync => IconName::RefreshCw,
-            Self::Security => IconName::ShieldCheck,
+            Self::Encryption => IconName::ShieldCheck,
         }
     }
 }
@@ -223,6 +223,37 @@ impl SettingsForm {
         }
     }
 
+    /// Take over the vault and S3 values that a finished security operation saved, so that saving
+    /// the form afterwards cannot write the previous prefix back.
+    pub(crate) fn adopt_config(
+        &mut self,
+        config: &Config,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s3 = &config.s3;
+        let vault = config
+            .vault
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        for (input, value) in [
+            (&self.vault, vault),
+            (&self.endpoint, s3.endpoint.clone()),
+            (&self.region, s3.region.clone()),
+            (&self.bucket, s3.bucket.clone()),
+            (&self.prefix, s3.prefix.clone()),
+            (&self.access_key_id, s3.access_key_id.clone()),
+            (&self.secret_access_key, s3.secret_access_key.clone()),
+        ] {
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        self.path_style = s3.path_style;
+        self.allow_http = s3.allow_http;
+        self.encryption_required = s3.encryption_required;
+        cx.notify();
+    }
+
     pub(crate) fn set_testing(&mut self, testing: bool, cx: &mut Context<Self>) {
         if self.testing != testing {
             self.testing = testing;
@@ -263,12 +294,16 @@ impl SettingsForm {
             .child(
                 SidebarMenu::new().children(SettingsPage::ALL.into_iter().map(|page| {
                     let form = form.clone();
+                    let app = self.app.clone();
                     SidebarMenuItem::new(page.title())
                         .id(page.nav_id())
                         .icon(page.icon())
                         .active(self.page == page)
-                        .on_click(move |_, _, cx| {
-                            form.update(cx, |form, cx| form.show_page(page, cx));
+                        .on_click(move |_, window, cx| {
+                            let form = form.clone();
+                            let _ = app.update(cx, |app, cx| {
+                                app.show_settings_page(&form, page, window, cx);
+                            });
                         })
                 })),
             )
@@ -350,13 +385,13 @@ impl SettingsForm {
             .child(Separator::horizontal())
             .child(
                 Form::new()
-                    .columns(2)
+                    .columns(6)
                     .gap_x_4()
                     .gap_y_3()
                     .child(
                         Field::new()
                             .label(t("settings.endpoint"))
-                            .col_span(2)
+                            .col_span(6)
                             .child(
                                 Input::new(&self.endpoint)
                                     .id("settings-endpoint-input")
@@ -364,14 +399,14 @@ impl SettingsForm {
                             ),
                     )
                     .child(
-                        Field::new().label(t("settings.region")).child(
+                        Field::new().label(t("settings.region")).col_span(2).child(
                             Input::new(&self.region)
                                 .id("settings-region-input")
                                 .aria_label(t("settings.region")),
                         ),
                     )
                     .child(
-                        Field::new().label(t("settings.bucket")).child(
+                        Field::new().label(t("settings.bucket")).col_span(2).child(
                             Input::new(&self.bucket)
                                 .id("settings-bucket-input")
                                 .aria_label(t("settings.bucket")),
@@ -385,23 +420,29 @@ impl SettingsForm {
                         ),
                     )
                     .child(
-                        Field::new().label(t("settings.access_key_id")).child(
-                            Input::new(&self.access_key_id)
-                                .id("settings-access-key-input")
-                                .aria_label(t("settings.access_key_id")),
-                        ),
+                        Field::new()
+                            .label(t("settings.access_key_id"))
+                            .col_span(3)
+                            .child(
+                                Input::new(&self.access_key_id)
+                                    .id("settings-access-key-input")
+                                    .aria_label(t("settings.access_key_id")),
+                            ),
                     )
                     .child(
-                        Field::new().label(t("settings.secret_access_key")).child(
-                            Input::new(&self.secret_access_key)
-                                .id("settings-secret-key-input")
-                                .content_type(InputContentType::Password)
-                                .mask_toggle()
-                                .aria_label(t("settings.secret_access_key")),
-                        ),
+                        Field::new()
+                            .label(t("settings.secret_access_key"))
+                            .col_span(3)
+                            .child(
+                                Input::new(&self.secret_access_key)
+                                    .id("settings-secret-key-input")
+                                    .content_type(InputContentType::Password)
+                                    .mask_toggle()
+                                    .aria_label(t("settings.secret_access_key")),
+                            ),
                     )
                     .child(
-                        Field::new().label_indent(false).col_span(2).child(
+                        Field::new().label_indent(false).col_span(6).child(
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
@@ -409,7 +450,7 @@ impl SettingsForm {
                         ),
                     )
                     .child(
-                        Field::new().label_indent(false).child(
+                        Field::new().label_indent(false).col_span(3).child(
                             Checkbox::new("settings-path-style")
                                 .label(t("settings.path_style"))
                                 .checked(self.path_style)
@@ -420,7 +461,7 @@ impl SettingsForm {
                         ),
                     )
                     .child(
-                        Field::new().label_indent(false).child(
+                        Field::new().label_indent(false).col_span(3).child(
                             Checkbox::new("settings-allow-http")
                                 .label(t("settings.allow_http"))
                                 .checked(self.allow_http)
@@ -463,59 +504,53 @@ impl SettingsForm {
                             }),
                     ),
             )
+            .child(Separator::horizontal())
+            .child(self.render_restore(restoring, cx))
             .into_any_element()
     }
 
-    fn render_security(&self, restoring: bool, cx: &mut Context<Self>) -> AnyElement {
-        let encryption_app = self.app.clone();
-        let encryption_form = cx.entity();
+    fn render_restore(&self, restoring: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        // A restore would replace the vault under a running or half-confirmed security operation.
+        let securing = self.app.upgrade().is_some_and(|app| {
+            app.read(cx)
+                .encryption_panel
+                .read(cx)
+                .blocks_reconfiguration()
+        });
         let restore_app = self.app.clone();
         let restore_form = cx.entity();
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(setting_row(
-                t("settings.encryption"),
-                t("settings.encryption_note"),
-                Button::new("settings-encryption")
-                    .label(t("settings.encryption_manage"))
-                    .outline()
-                    .disabled(restoring)
-                    .on_click(move |_, window, cx| {
-                        let form = encryption_form.clone();
-                        let _ = encryption_app.update(cx, |app, cx| {
-                            app.open_encryption(Some(form), window, cx);
-                        });
-                    }),
-                cx,
-            ))
-            .child(Separator::horizontal())
-            .child(setting_row(
-                t("settings.restore"),
-                t("settings.restore_note"),
-                Button::new("settings-restore")
-                    .label(t(if restoring {
-                        "settings.restoring"
-                    } else {
-                        "settings.restore_action"
-                    }))
-                    .outline()
-                    .loading(restoring)
-                    .disabled(restoring)
-                    .on_click(move |_, window, cx| {
-                        let form = restore_form.clone();
-                        let _ = restore_app.update(cx, |app, cx| {
-                            app.restore_vault(form, window, cx);
-                        });
-                    }),
-                cx,
-            ))
-            .into_any_element()
+        setting_row(
+            t("settings.restore"),
+            t("settings.restore_note"),
+            Button::new("settings-restore")
+                .label(t(if restoring {
+                    "settings.restoring"
+                } else {
+                    "settings.restore_action"
+                }))
+                .outline()
+                .loading(restoring)
+                .disabled(restoring || securing)
+                .on_click(move |_, window, cx| {
+                    let form = restore_form.clone();
+                    let _ = restore_app.update(cx, |app, cx| {
+                        app.restore_vault(form, window, cx);
+                    });
+                }),
+            cx,
+        )
+    }
+
+    fn render_encryption(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.app.upgrade() {
+            Some(app) => app.read(cx).encryption_panel.clone().into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 }
 
 /// A title and its explanation on the leading side, with the control they describe trailing.
-fn setting_row(
+pub(crate) fn setting_row(
     title: SharedString,
     note: SharedString,
     control: impl IntoElement,
@@ -549,7 +584,7 @@ impl Render for SettingsForm {
         let content = match self.page {
             SettingsPage::General => self.render_general(cx),
             SettingsPage::Sync => self.render_sync(restoring, cx),
-            SettingsPage::Security => self.render_security(restoring, cx),
+            SettingsPage::Encryption => self.render_encryption(cx),
         };
         div().flex().size_full().child(self.render_nav(cx)).child(
             // Keyed by page so that each one keeps its own scroll position.
