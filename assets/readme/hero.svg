@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">Notas — local-first Markdown notes for Linux</title>
+  <desc id="hero-desc">The Notas wordmark on a black background beside a Field Notes Markdown document: raw source with a heading and task items becomes a rendered heading and checklist. Plain Markdown files stay on disk, with optional end-to-end encrypted S3-compatible sync.</desc>
+
+  <rect x="0.5" y="0.5" width="1199" height="399" rx="20" fill="#0A0A0A" stroke="#262626"/>
+
+  <g id="title-block">
+    <circle cx="70" cy="66" r="3.5" fill="#60A5FA"/>
+    <text x="84" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="18" font-weight="500" letter-spacing="1.2" fill="#A3A3A3">LOCAL-FIRST MARKDOWN NOTES · LINUX</text>
+    <text x="62" y="184" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="98" font-weight="700" letter-spacing="-2.5" fill="#FAFAFA">Notas</text>
+    <text x="64" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="25" fill="#FAFAFA">Plain Markdown files on disk.</text>
+    <text x="64" y="272" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="25" fill="#A3A3A3">S3-compatible sync, with optional</text>
+    <text x="64" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="25" fill="#A3A3A3">end-to-end encryption.</text>
+  </g>
+
+  <g id="note-card">
+    <rect x="651" y="47" width="490" height="280" rx="14" fill="#000000" opacity="0.55"/>
+    <rect x="646" y="40" width="490" height="280" rx="14" fill="#121212" stroke="#2E2E2E" stroke-width="1.5"/>
+
+    <g id="card-header">
+      <g transform="translate(672 56)">
+        <rect x="0" y="0" width="13" height="17" rx="2.5" fill="none" stroke="#60A5FA" stroke-width="1.6"/>
+        <path d="M3.5 5.5h6M3.5 8.7h6M3.5 11.9h4" fill="none" stroke="#60A5FA" stroke-width="1.4" stroke-linecap="round"/>
+      </g>
+      <text x="694" y="73" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="18" fill="#A3A3A3">Northstar / Projects / Field Notes.md</text>
+      <line x1="646" y1="92" x2="1136" y2="92" stroke="#262626" stroke-width="1"/>
+    </g>
+
+    <g id="markdown-source">
+      <text x="672" y="128" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="21" fill="#FAFAFA"><tspan fill="#60A5FA" font-weight="700">#</tspan> Field Notes<tspan fill="#60A5FA">▌</tspan></text>
+      <text x="672" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="21" fill="#FAFAFA"><tspan fill="#737373">-</tspan> <tspan fill="#60A5FA" font-weight="700">[x]</tspan> Capture the spark</text>
+      <text x="672" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="21" fill="#A3A3A3"><tspan fill="#737373">- [ ]</tspan> Pair a second device</text>
+    </g>
+
+    <g id="source-to-preview">
+      <line x1="672" y1="208" x2="1080" y2="208" stroke="#262626" stroke-width="1"/>
+      <path d="M1089 204l7 7 7-7" fill="none" stroke="#60A5FA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <g id="rendered-preview">
+      <text x="672" y="246" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="31" font-weight="700" fill="#FAFAFA">Field Notes</text>
+
+      <rect x="672" y="262" width="16" height="16" rx="3.5" fill="#60A5FA"/>
+      <path d="M675.5 270.5l3.2 3.2 6-7.2" fill="none" stroke="#0A0A0A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="698" y="277" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="21" fill="#A3A3A3">Capture the spark</text>
+
+      <rect x="672.9" y="290.9" width="14.2" height="14.2" rx="2.7" fill="none" stroke="#737373" stroke-width="1.8"/>
+      <text x="698" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="21" fill="#FAFAFA">Pair a second device</text>
+    </g>
+  </g>
+
+  <g id="metadata">
+    <line x1="64" y1="348" x2="1136" y2="348" stroke="#262626" stroke-width="1"/>
+    <text x="64" y="378" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="18" fill="#A3A3A3">RUST 2024 · GPUI KIT · SQLITE FTS5</text>
+    <text x="1136" y="378" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="18" fill="#A3A3A3">LINUX DESKTOP · X11 + WAYLAND</text>
+  </g>
+</svg>

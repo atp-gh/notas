@@ -1,0 +1,130 @@
+# Notas agent instructions
+
+Notas is a local-first Markdown notes desktop application for Linux, built with Rust 2024 and
+GPUI Kit, with plaintext and end-to-end-encrypted S3-compatible sync. The repository is a Cargo
+workspace; run the commands below from the repository root.
+
+## Repository map
+
+- `crates/notas-core`: GPUI-independent services.
+  - `src/config.rs`: XDG paths, TOML configuration, and `NOTAS_*` environment overrides.
+  - `src/vault.rs`, `src/fsutil.rs`, `src/watcher.rs`: vault notes and managed `_assets/` files,
+    atomic writes, and filesystem watching.
+  - `src/index.rs`: SQLite FTS5 trigram index and search.
+  - `src/sync/`: S3-compatible plaintext/E2EE sync, manifests, merge rules, key management,
+    pairing/recovery, migration, and local state.
+  - `tests/sync_engine.rs`, `tests/sync_e2ee.rs`, `tests/sync_migration.rs`,
+    `tests/sync_security.rs`: sync, encryption, migration, and key-lifecycle integration tests
+    using in-memory or test object stores.
+  - `tests/sync_s3_e2ee_live.rs`: opt-in live S3-compatible encrypted-sync test requiring an
+    isolated non-production bucket.
+  - `examples/bench.rs`: core performance benchmark.
+- `crates/notas-app`: GPUI desktop binary (`notas`).
+  - `src/main.rs`: desktop entry point, locale initialization, and window setup.
+  - `src/app.rs`: application state, lifecycle, commands, and orchestration.
+  - `src/view.rs`: rendering for the shell, editor/preview, tree, overlays, and status bar.
+  - `src/model.rs`: UI state and persisted per-vault preferences.
+  - `src/actions.rs`: keybindings.
+  - `src/i18n.rs`, `locales/`: localized UI lookup and en-US/zh-CN TOML resources.
+  - `src/app_assets.rs`: bundled component and selected Markdown icon assets.
+  - `src/markdown.rs`: pure Markdown formatting edits for the editor.
+  - `src/image.rs`: image paste, import, and Markdown insertion workflows.
+  - `src/search.rs`: unified title/full-text search scopes and result palette rows.
+  - `src/index_worker.rs`: background index thread and channel events.
+  - `src/sync_worker.rs`: dedicated sync/security thread, Tokio runtime, and channel events.
+  - `src/encryption.rs`: encryption unlock, migration, pairing, recovery, and device-management UI.
+  - `src/mermaid_engine.rs`: Mermaid source to checked SVG through `merman`; no GPUI state, file,
+    or network access.
+  - `src/mermaid.rs`: Mermaid preview plugin, per-note diagram state, and image cache.
+  - `src/mermaid_viewer.rs`: zoom and pan dialog for one diagram.
+  - `src/settings.rs`: settings dialog.
+  - `src/tests.rs`: headless GPUI UI integration tests and the ignored app benchmark.
+- `Cargo.lock`: committed dependency lockfile; update it when dependencies change.
+
+## Setup and commands
+
+The workspace requires Rust 1.100 or newer (`rust-version` in `Cargo.toml`). There is no checked-in
+CI workflow or packaging step.
+
+- Check all targets: `cargo check --workspace --all-targets`
+- Format (modifies source files): `cargo fmt --all`
+- Check formatting: `cargo fmt --all -- --check`
+- Lint: `cargo clippy --workspace --all-targets`
+- Run all tests serially: `cargo test --workspace -- --test-threads=1`
+- Run core tests only: `cargo test -p notas-core`
+- Run sync integration tests:
+  - `cargo test -p notas-core --test sync_engine`
+  - `cargo test -p notas-core --test sync_e2ee`
+  - `cargo test -p notas-core --test sync_migration`
+  - `cargo test -p notas-core --test sync_security`
+- Run the opt-in live S3 E2EE test (requires an isolated non-production bucket and
+  `NOTAS_TEST_S3_*` environment variables; see `crates/notas-core/tests/sync_s3_e2ee_live.rs`):
+  `cargo test -p notas-core --test sync_s3_e2ee_live -- --ignored --nocapture --test-threads=1`
+- Run app/UI tests serially: `cargo test -p notas-app -- --test-threads=1`
+- Run one UI test, for example:
+  `cargo test -p notas-app tests::editing_autosaves_and_mode_shortcuts_work -- --test-threads=1`
+- Build the release application: `cargo build --release -p notas-app`
+- Launch in a graphical Linux session: `cargo run -p notas-app`
+- Core benchmark (release): `cargo run --release -p notas-core --example bench`
+- App benchmark (release, ignored by default):
+  `cargo test --release -p notas-app bench_app_budgets -- --ignored --nocapture --test-threads=1`
+
+For a focused change, run the relevant package or test target first. Before handoff, run the
+workspace tests serially, the formatting check, and clippy. Benchmarks are optional except for
+performance-sensitive changes; report measured results in the handoff.
+
+## Architecture and change rules
+
+- Keep `notas-core` independent of GPUI. Keep filesystem, SQLite, and network work off the UI
+  thread; communicate with workers through the existing async channels.
+- The vault's plain files are the source of truth. Search indexes, sync baselines, and UI state
+  belong in the XDG data directory, not in the vault.
+- Keep managed attachments under the reserved top-level `_assets/` directory; it is excluded from
+  the note tree and index, and imports must use the non-overwriting vault helpers.
+- Preserve the sync protocol's safety rules: immutable BLAKE3-addressed objects (ciphertext hashes
+  for E2EE), conditional manifest writes, conflict copies instead of silent overwrites, tombstones
+  for deletions, and fingerprint-bound confirmation for destructive deletion plans. Do not add an
+  overwrite fallback for backends without conditional writes.
+- Keep E2EE fail closed: an encryption-required configuration must never silently select plaintext
+  sync. Preserve protocol/keyset guards, generation and rollback checks, and immutable key envelopes.
+- Keep plaintext-to-encrypted migration two-phase and target a different prefix: preparation has no
+  target or local side effects, the source prefix remains unchanged, and local state advances only
+  after the encrypted commit.
+- Keep unlocked vault secrets inside `sync_worker`; `encryption.rs` holds UI state, not vault keys.
+  Preserve generation/operation IDs and committed/save-only retry handling so stale events cannot
+  affect a reconfigured vault and committed remote operations are not repeated.
+- Do not bypass the trash-backed deletion path or turn a failed trash operation into a silent
+  permanent delete.
+- Use the actual GPUI Kit APIs present in the locked dependencies; do not invent component methods
+  or translate examples from another UI framework by analogy. Follow the existing `Entity` state,
+  stable-ID, worker, and action patterns in `notas-app`.
+- UI tests use `#[gpui_kit::test]` and `NotasApp::with_paths`; that constructor deliberately disables
+  OS worker threads for deterministic headless tests. Use temporary `AppPaths` and vaults in tests.
+  Test real worker behavior separately rather than enabling production workers in every UI test.
+- Keep hot paths allocation-conscious. Do not copy or reparse whole large documents on the UI thread
+  when an existing editor/rope or background-worker path can do the work.
+- Add or change UI copy in both `crates/notas-app/locales/en-US.toml` and
+  `crates/notas-app/locales/zh-CN.toml`; keep keys and `%{...}` placeholders aligned. Use the `i18n`
+  helpers rather than hard-coding new user-facing strings.
+- Code comments and commit messages are English. UI copy uses en-US source strings and zh-CN
+  translations. User-facing conversation may be Chinese.
+- Use stable dependency versions and commit `Cargo.lock`. `target/` is generated and ignored; do not
+  edit generated build output.
+
+## Safety and validation boundaries
+
+- The user configuration at `$XDG_CONFIG_HOME/notas/config.toml` contains plaintext S3 credentials
+  and is written with `0600` permissions on Unix. Never commit it, print secrets, or add credentials
+  to tests, fixtures, logs, or this file. `NOTAS_*` environment variables can override configuration.
+- Treat vault keys, passwords, recovery phrases, pairing SAS values, and recovery QR images as
+  secrets. Never print or commit them, use real values in tests, or include them in fixtures or logs;
+  preserve zeroization and clear secret UI inputs after dispatch.
+- Do not run sync, migration, pairing, recovery, revocation, or remote deletion against a user's real
+  vault or production S3 bucket for verification. Use temporary directories and the in-memory/test
+  object stores already used by the core tests. The ignored `sync_s3_e2ee_live` test is opt-in and
+  must target an isolated non-production bucket.
+- E2EE does not encrypt the local vault or SQLite index. Plaintext-backup acknowledgement only
+  records the user's confirmation; it does not delete remote data.
+- Filesystem deletion, sync, and external-change handling can affect user data. Preserve the existing
+  confirmation and conflict flows and do not use destructive cleanup commands to validate changes.
+- Report which checks were actually run; do not describe inspected commands as executed.

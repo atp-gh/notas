@@ -1,0 +1,38 @@
+[package]
+name = "notas-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+
+[[bin]]
+name = "notas"
+path = "src/main.rs"
+
+[features]
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+async-channel = "2"
+clipboard-rs = { version = "0.3.6", default-features = false }
+gpui-kit = { version = "1.1.0", features = ["tree-sitter-languages"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "pnm"] }
+merman = { version = "=0.13.1", features = ["parity-svg"] }
+notas-core = { workspace = true }
+object_store = "0.14"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+roxmltree = "0.21"
+rust-i18n = "4.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+gpui-kit = { version = "1.1.0", features = ["tree-sitter-languages", "test-support"] }
+tempfile = "3"

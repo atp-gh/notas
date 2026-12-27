@@ -1,0 +1,41 @@
+[package]
+name = "notas-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+
+[features]
+test-util = []
+
+[dependencies]
+anyhow = "1"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+base64 = "0.23"
+bip39 = { version = "3", features = ["zeroize"] }
+blake3 = "1"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+async-channel = "2"
+getrandom = "0.4"
+hkdf = "0.13"
+notify = "9"
+object_store = { version = "0.14", features = ["aws"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+secret-service = { version = "6", features = ["crypto-rust"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "macros"] }
+toml = "1"
+trash = "5"
+uuid = { version = "1", features = ["v7"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+zeroize = "1"
+
+[dev-dependencies]
+async-trait = "0.1"
+futures = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
