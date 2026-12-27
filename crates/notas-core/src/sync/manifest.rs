@@ -82,6 +82,12 @@ pub struct Manifest {
 
 const MANIFEST_FINGERPRINT_DOMAIN: &[u8] = b"notas/s3-e2ee/logical-manifest-fingerprint/v1\0";
 
+fn tombstone_expired(entry: &ManifestEntry, now: i64) -> bool {
+    entry.deleted_at.is_some_and(|deleted_at| {
+        !(deleted_at > now || now.saturating_sub(deleted_at) <= TOMBSTONE_TTL_SECS)
+    })
+}
+
 pub(crate) fn manifest_fingerprint(manifest: &Manifest) -> Result<String, SyncError> {
     let logical = serde_json::to_vec(manifest).map_err(|error| {
         SyncError::Other(format!(
@@ -124,12 +130,24 @@ impl Manifest {
 
     /// Remove tombstones older than [`TOMBSTONE_TTL_SECS`]. Future timestamps are kept.
     pub fn prune_tombstones(&mut self, now: i64) {
-        self.entries.retain(|_, entry| match entry.deleted_at {
-            Some(deleted_at) => {
-                deleted_at > now || now.saturating_sub(deleted_at) <= TOMBSTONE_TTL_SECS
-            }
-            None => true,
-        });
+        self.entries
+            .retain(|_, entry| !tombstone_expired(entry, now));
+    }
+
+    pub(crate) fn has_expired_tombstones(&self, now: i64) -> bool {
+        self.entries
+            .values()
+            .any(|entry| tombstone_expired(entry, now))
+    }
+
+    /// Whether the active entries are exactly `base` without allocating a new map.
+    pub(crate) fn matches_active(&self, base: &BTreeMap<String, String>) -> bool {
+        self.active_count() == base.len()
+            && self
+                .entries
+                .iter()
+                .filter(|(_, entry)| !entry.is_tombstone())
+                .all(|(path, entry)| base.get(path) == Some(&entry.hash))
     }
 
     /// Active path -> hash map.

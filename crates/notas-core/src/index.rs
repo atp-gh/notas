@@ -12,6 +12,24 @@ use crate::vault::{self, VaultError};
 
 const SCHEMA_VERSION: i64 = 2;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
+/// Populate the FTS index in one pass when creating a fresh index of at least this size.
+const BULK_FRESH_THRESHOLD: usize = 64;
+const INSERT_NOTE_SQL: &str = "INSERT INTO notes (path, title, size, mtime_ns, hash, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(path) DO UPDATE SET
+                 title = excluded.title,
+                 size = excluded.size,
+                 mtime_ns = excluded.mtime_ns,
+                 hash = excluded.hash,
+                 content = excluded.content";
+const UPDATE_METADATA_SQL: &str = "UPDATE notes SET size = ?2, mtime_ns = ?3 WHERE path = ?1";
+const SELECT_HASH_SQL: &str = "SELECT hash FROM notes WHERE path = ?1";
+const DELETE_NOTE_SQL: &str = "DELETE FROM notes WHERE path = ?1";
+const DROP_TRIGGERS_SQL: &str = "DROP TRIGGER IF EXISTS notes_ai; DROP TRIGGER IF EXISTS notes_ad; DROP TRIGGER IF EXISTS notes_au;";
+const DROP_TABLES_SQL: &str = "DROP TABLE IF EXISTS notes_fts;
+                 DROP TABLE IF EXISTS notes;
+                 DROP TABLE IF EXISTS meta;";
+const POPULATE_FTS_SQL: &str = "INSERT INTO notes_fts(rowid, title, path, content) SELECT id, title, path, content FROM notes;";
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -90,15 +108,10 @@ impl Index {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != SCHEMA_VERSION {
             // The index is always rebuildable, so a schema change resets it.
-            conn.execute_batch(
-                "DROP TRIGGER IF EXISTS notes_ai;
-                 DROP TRIGGER IF EXISTS notes_ad;
-                 DROP TRIGGER IF EXISTS notes_au;
-                 DROP TABLE IF EXISTS notes_fts;
-                 DROP TABLE IF EXISTS notes;
-                 DROP TABLE IF EXISTS meta;",
-            )?;
-            conn.execute_batch(SCHEMA)?;
+            conn.execute_batch(DROP_TRIGGERS_SQL)?;
+            conn.execute_batch(DROP_TABLES_SQL)?;
+            let schema = format!("{SCHEMA_SQL}{TRIGGERS_SQL}");
+            conn.execute_batch(&schema)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         Ok(Self { conn })
@@ -122,40 +135,28 @@ impl Index {
     ) -> Result<bool> {
         let title = vault::note_title(rel_path);
         let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-        let existing: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT hash FROM notes WHERE path = ?1",
-                params![rel_path],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let existing = read_stored_hash(&self.conn, rel_path)?;
         if existing.as_deref() == Some(hash.as_str()) {
-            self.conn.execute(
-                "UPDATE notes SET size = ?2, mtime_ns = ?3 WHERE path = ?1",
-                params![rel_path, size as i64, mtime_ns as i64],
-            )?;
+            self.update_metadata(rel_path, size, mtime_ns)?;
             return Ok(false);
         }
-        self.conn.execute(
-            "INSERT INTO notes (path, title, size, mtime_ns, hash, content)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(path) DO UPDATE SET
-                 title = excluded.title,
-                 size = excluded.size,
-                 mtime_ns = excluded.mtime_ns,
-                 hash = excluded.hash,
-                 content = excluded.content",
-            params![rel_path, title, size as i64, mtime_ns as i64, hash, content],
-        )?;
+        write_note_row(&self.conn, rel_path, &title, &hash, content, size, mtime_ns)?;
         Ok(true)
+    }
+
+    fn update_metadata(&self, rel_path: &str, size: u64, mtime_ns: u64) -> Result<()> {
+        self.conn
+            .prepare_cached(UPDATE_METADATA_SQL)?
+            .execute(params![rel_path, size as i64, mtime_ns as i64])?;
+        Ok(())
     }
 
     /// Remove a note from the index.
     pub fn remove(&mut self, rel_path: &str) -> Result<bool> {
         let changed = self
             .conn
-            .execute("DELETE FROM notes WHERE path = ?1", params![rel_path])?;
+            .prepare_cached(DELETE_NOTE_SQL)?
+            .execute(params![rel_path])?;
         Ok(changed > 0)
     }
 
@@ -163,74 +164,145 @@ impl Index {
     /// read again unless `force` is set.
     pub fn sync_with_vault(&mut self, vault_root: &Path, force: bool) -> Result<IndexSyncReport> {
         let snapshot = vault::scan_vault(vault_root)?;
-        let existing: HashMap<String, (u64, u64)> = {
+        let existing: HashMap<String, ExistingNote> = {
             let mut stmt = self
                 .conn
                 .prepare("SELECT path, size, mtime_ns FROM notes")?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i64>(2)? as u64,
+                    ExistingNote {
+                        size: row.get::<_, i64>(1)? as u64,
+                        mtime_ns: row.get::<_, i64>(2)? as u64,
+                    },
                 ))
             })?;
             let mut map = HashMap::new();
             for row in rows {
-                let (path, size, mtime) = row?;
-                map.insert(path, (size, mtime));
+                let (path, note) = row?;
+                map.insert(path, note);
             }
             map
         };
 
         let mut report = IndexSyncReport::default();
-        let mut seen = std::collections::HashSet::new();
-        let scanned_paths: std::collections::HashSet<String> = snapshot
+        if existing.is_empty() && snapshot.notes.len() >= BULK_FRESH_THRESHOLD {
+            return self.bulk_build_fresh(&snapshot.notes, report);
+        }
+        let scanned_paths: std::collections::HashSet<&str> = snapshot
             .notes
             .iter()
-            .map(|note| note.rel_path.clone())
+            .map(|note| note.rel_path.as_str())
             .collect();
 
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
             for note in &snapshot.notes {
-                seen.insert(note.rel_path.clone());
+                let previous = existing.get(&note.rel_path);
                 let unchanged = !force
-                    && existing
-                        .get(&note.rel_path)
-                        .is_some_and(|&(size, mtime)| size == note.size && mtime == note.mtime_ns);
+                    && previous.is_some_and(|note_existing| {
+                        note_existing.size == note.size && note_existing.mtime_ns == note.mtime_ns
+                    });
                 if unchanged {
                     report.unchanged += 1;
                     continue;
                 }
-                match vault::read_note(vault_root, &note.rel_path) {
-                    Ok(content) => {
-                        let is_new = !existing.contains_key(&note.rel_path);
-                        let changed =
-                            self.upsert_source(&note.rel_path, &content, note.size, note.mtime_ns)?;
-                        if is_new {
-                            report.added += 1;
-                        } else if changed {
-                            report.updated += 1;
+                match read_snapshot_note(note)? {
+                    Some(content) => {
+                        let title = vault::note_title(&note.rel_path);
+                        let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+                        if previous.is_some() {
+                            let stored = read_stored_hash(&self.conn, &note.rel_path)?;
+                            if stored.as_deref() == Some(hash.as_str()) {
+                                self.update_metadata(&note.rel_path, note.size, note.mtime_ns)?;
+                                report.unchanged += 1;
+                            } else {
+                                write_note_row(
+                                    &self.conn,
+                                    &note.rel_path,
+                                    &title,
+                                    &hash,
+                                    &content,
+                                    note.size,
+                                    note.mtime_ns,
+                                )?;
+                                report.updated += 1;
+                            }
                         } else {
-                            report.unchanged += 1;
+                            write_note_row(
+                                &self.conn,
+                                &note.rel_path,
+                                &title,
+                                &hash,
+                                &content,
+                                note.size,
+                                note.mtime_ns,
+                            )?;
+                            report.added += 1;
                         }
                     }
-                    Err(VaultError::NotUtf8(_)) => {
+                    None => {
                         report.skipped_non_utf8 += 1;
                         report.non_utf8_paths.push(note.rel_path.clone());
                         if self.remove(&note.rel_path)? {
                             report.removed += 1;
                         }
                     }
-                    Err(error) => return Err(error.into()),
                 }
             }
             for path in existing.keys() {
-                if !scanned_paths.contains(path) {
+                if !scanned_paths.contains(path.as_str()) {
                     self.remove(path)?;
                     report.removed += 1;
                 }
             }
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(report)
+            }
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    /// Insert a fresh batch with FTS triggers disabled, then populate the FTS index in one pass.
+    fn bulk_build_fresh(
+        &mut self,
+        notes: &[vault::NoteEntry],
+        mut report: IndexSyncReport,
+    ) -> Result<IndexSyncReport> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        self.conn.execute_batch(DROP_TRIGGERS_SQL)?;
+        let result = (|| -> Result<()> {
+            {
+                let mut insert = self.conn.prepare_cached(INSERT_NOTE_SQL)?;
+                for note in notes {
+                    let Some(content) = read_snapshot_note(note)? else {
+                        report.skipped_non_utf8 += 1;
+                        report.non_utf8_paths.push(note.rel_path.clone());
+                        continue;
+                    };
+                    let title = vault::note_title(&note.rel_path);
+                    let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+                    insert.execute(params![
+                        note.rel_path,
+                        title,
+                        note.size as i64,
+                        note.mtime_ns as i64,
+                        hash,
+                        content
+                    ])?;
+                    report.added += 1;
+                }
+            }
+            self.conn.execute_batch(POPULATE_FTS_SQL)?;
+            self.conn.execute_batch(TRIGGERS_SQL)?;
             Ok(())
         })();
 
@@ -402,33 +474,79 @@ fn find_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     if let Some(offset) = haystack.find(needle) {
         return Some(offset);
     }
-    let haystack_ascii = haystack.to_ascii_lowercase();
-    let needle_ascii = needle.to_ascii_lowercase();
-    if let Some(offset) = haystack_ascii.find(&needle_ascii) {
-        return Some(offset);
+    if needle.is_ascii() {
+        if let Some(offset) = find_ascii_case_insensitive(haystack.as_bytes(), needle.as_bytes()) {
+            return Some(offset);
+        }
+        if haystack.is_ascii() {
+            return None;
+        }
     }
-    let (lower, offsets) = lowercase_with_offsets(haystack);
     let needle_lower: String = needle.chars().flat_map(char::to_lowercase).collect();
-    if needle_lower.is_empty() {
-        return None;
-    }
-    lower.find(&needle_lower).map(|pos| offsets[pos].start)
+    find_lowercase_match(haystack, &needle_lower)
 }
 
-/// Lowercased text plus the original byte range behind every byte of the lowercase form.
-fn lowercase_with_offsets(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
-    let lower = text.to_lowercase();
-    let mut offsets = Vec::with_capacity(lower.len());
-    for (start, ch) in text.char_indices() {
-        let range = start..start + ch.len_utf8();
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let last_start = haystack.len() - needle.len();
+    let first = needle[0];
+    for start in 0..=last_start {
+        if haystack[start].eq_ignore_ascii_case(&first)
+            && haystack[start..start + needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(left, right)| left.eq_ignore_ascii_case(right))
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
+/// KMP match of a lowercased needle against the lowercase stream of `haystack`, mapping the
+/// match back to the original byte offset without building a per-byte offset table.
+fn find_lowercase_match(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let needle = needle_lower.as_bytes();
+    let needle_len = needle.len();
+    if needle_len == 0 {
+        return None;
+    }
+    let mut failure = vec![0usize; needle_len];
+    let mut matched = 0;
+    for index in 1..needle_len {
+        while matched > 0 && needle[index] != needle[matched] {
+            matched = failure[matched - 1];
+        }
+        if needle[index] == needle[matched] {
+            matched += 1;
+        }
+        failure[index] = matched;
+    }
+
+    let mut matched = 0;
+    let mut stream_len = 0usize;
+    let mut starts = vec![0usize; needle_len];
+    for (start, ch) in haystack.char_indices() {
+        let mut buf = [0u8; 4];
         for lower_ch in ch.to_lowercase() {
-            for _ in 0..lower_ch.len_utf8() {
-                offsets.push(range.clone());
+            for &byte in lower_ch.encode_utf8(&mut buf).as_bytes() {
+                starts[stream_len % needle_len] = start;
+                stream_len += 1;
+                while matched > 0 && needle[matched] != byte {
+                    matched = failure[matched - 1];
+                }
+                if needle[matched] == byte {
+                    matched += 1;
+                    if matched == needle_len {
+                        return Some(starts[(stream_len - needle_len) % needle_len]);
+                    }
+                }
             }
         }
     }
-    debug_assert_eq!(offsets.len(), lower.len());
-    (lower, offsets)
+    None
 }
 
 fn make_snippet(content: &str, offset: usize) -> Option<String> {
@@ -491,7 +609,49 @@ fn escape_like(input: &str) -> String {
     out
 }
 
-const SCHEMA: &str = r#"
+struct ExistingNote {
+    size: u64,
+    mtime_ns: u64,
+}
+
+fn read_stored_hash(conn: &Connection, rel_path: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare_cached(SELECT_HASH_SQL)?;
+    Ok(stmt
+        .query_row(params![rel_path], |row| row.get::<_, String>(0))
+        .optional()?)
+}
+
+fn read_snapshot_note(note: &vault::NoteEntry) -> Result<Option<String>> {
+    let bytes = std::fs::read(&note.abs_path).map_err(|source| {
+        IndexError::Vault(VaultError::Io {
+            path: note.abs_path.clone(),
+            source,
+        })
+    })?;
+    Ok(String::from_utf8(bytes).ok())
+}
+
+fn write_note_row(
+    conn: &Connection,
+    rel_path: &str,
+    title: &str,
+    hash: &str,
+    content: &str,
+    size: u64,
+    mtime_ns: u64,
+) -> Result<()> {
+    conn.prepare_cached(INSERT_NOTE_SQL)?.execute(params![
+        rel_path,
+        title,
+        size as i64,
+        mtime_ns as i64,
+        hash,
+        content
+    ])?;
+    Ok(())
+}
+
+const SCHEMA_SQL: &str = r#"
 CREATE TABLE notes (
     id INTEGER PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
@@ -509,6 +669,9 @@ CREATE VIRTUAL TABLE notes_fts USING fts5(
     content_rowid='id',
     tokenize='trigram'
 );
+"#;
+
+const TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
     INSERT INTO notes_fts(rowid, title, path, content) VALUES (new.id, new.title, new.path, new.content);
 END;
@@ -617,6 +780,48 @@ mod tests {
         let report = index.sync_with_vault(dir.path(), true).unwrap();
         assert!(report.unchanged >= 1);
         assert_eq!(index.note_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn fresh_large_bulk_build_rebuilds_fts_and_keeps_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..BULK_FRESH_THRESHOLD {
+            write(
+                dir.path(),
+                &format!("notes/note-{index:03}.md"),
+                &format!("# Note {index}\n\nbulk marker content {index}\n"),
+            );
+        }
+        fs::write(dir.path().join("bad.md"), [0xff, 0xfe, 0x00]).unwrap();
+
+        let mut index = Index::open_in_memory().unwrap();
+        let report = index.sync_with_vault(dir.path(), false).unwrap();
+        assert_eq!(report.added, BULK_FRESH_THRESHOLD);
+        assert_eq!(report.skipped_non_utf8, 1);
+        assert_eq!(index.note_count().unwrap(), BULK_FRESH_THRESHOLD);
+        assert_eq!(index.search("bulk marker", 5).unwrap().len(), 5);
+
+        write(
+            dir.path(),
+            "notes/note-000.md",
+            "# Note 0\n\nupdated trigger token\n",
+        );
+        fs::remove_file(dir.path().join("notes/note-001.md")).unwrap();
+        write(dir.path(), "extra.md", "# Extra\n\nnewnote trigger token\n");
+
+        let report = index.sync_with_vault(dir.path(), false).unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(report.updated, 1);
+        assert_eq!(report.removed, 1);
+        assert_eq!(
+            index.search("updated", 5).unwrap()[0].path,
+            "notes/note-000.md"
+        );
+        assert_eq!(index.search("newnote", 5).unwrap()[0].path, "extra.md");
+        assert_eq!(
+            index.search("bulk marker", 100).unwrap().len(),
+            BULK_FRESH_THRESHOLD - 2
+        );
     }
 
     #[test]

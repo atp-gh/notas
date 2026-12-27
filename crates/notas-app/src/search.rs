@@ -87,7 +87,6 @@ pub(crate) struct TitleHit {
     pub(crate) folder: String,
     pub(crate) title_ranges: Vec<Range<usize>>,
     pub(crate) folder_ranges: Vec<Range<usize>>,
-    score: u32,
 }
 
 /// One row in the unified palette.
@@ -116,49 +115,72 @@ pub(crate) fn fuzzy_title_hits(
     query: &str,
     limit: usize,
 ) -> Vec<TitleHit> {
-    let terms: Vec<&str> = query.split_whitespace().collect();
-    let mut hits: Vec<TitleHit> = Vec::new();
-    for note in notes {
-        if excluded.contains(&note.rel_path) {
+    struct Candidate {
+        index: usize,
+        score: u32,
+        title_ranges: Vec<Range<usize>>,
+        folder_ranges: Vec<Range<usize>>,
+    }
+
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| term.chars().flat_map(char::to_lowercase).collect())
+        .collect();
+    let mut candidates = Vec::new();
+    for (index, note) in notes.iter().enumerate() {
+        if excluded.contains(note.rel_path.as_str()) {
             continue;
         }
-        let title = vault::note_title(&note.rel_path);
+        let title = vault::note_title_ref(&note.rel_path);
         let folder = parent_folder(&note.rel_path);
         let mut title_ranges = Vec::new();
         let mut folder_ranges = Vec::new();
         let mut score = 0u32;
+        let mut matched_all = true;
         for term in &terms {
-            if let Some(matched) = match_term(&title, term) {
+            if let Some(matched) = match_term(title, term) {
                 score += matched.score;
                 title_ranges.extend(matched.ranges);
             } else if let Some(matched) = match_term(folder, term) {
                 score += matched.score + 4;
                 folder_ranges.extend(matched.ranges);
             } else {
-                score = u32::MAX;
+                matched_all = false;
                 break;
             }
         }
-        if score == u32::MAX {
+        if !matched_all || score == u32::MAX {
             continue;
         }
-        hits.push(TitleHit {
-            path: note.rel_path.clone(),
-            title,
-            folder: folder.to_string(),
-            title_ranges: merge_ranges(title_ranges),
-            folder_ranges: merge_ranges(folder_ranges),
+        candidates.push(Candidate {
+            index,
             score,
+            title_ranges,
+            folder_ranges,
         });
     }
-    hits.sort_by(|a, b| {
-        a.score
-            .cmp(&b.score)
-            .then_with(|| a.path.len().cmp(&b.path.len()))
-            .then_with(|| a.path.cmp(&b.path))
+    candidates.sort_by(|left, right| {
+        let left_note = &notes[left.index];
+        let right_note = &notes[right.index];
+        left.score
+            .cmp(&right.score)
+            .then_with(|| left_note.rel_path.len().cmp(&right_note.rel_path.len()))
+            .then_with(|| left_note.rel_path.cmp(&right_note.rel_path))
     });
-    hits.truncate(limit);
-    hits
+    candidates.truncate(limit);
+    candidates
+        .into_iter()
+        .map(|candidate| {
+            let note = &notes[candidate.index];
+            TitleHit {
+                path: note.rel_path.clone(),
+                title: vault::note_title_ref(&note.rel_path).to_string(),
+                folder: parent_folder(&note.rel_path).to_string(),
+                title_ranges: merge_ranges(candidate.title_ranges),
+                folder_ranges: merge_ranges(candidate.folder_ranges),
+            }
+        })
+        .collect()
 }
 
 /// Compose the rows for one scope. `All` puts title matches first and then full-text
@@ -264,18 +286,20 @@ struct TermMatch {
 
 /// Substring first, then greedy subsequence. Score 0 prefix, 1 word boundary,
 /// 2 interior substring, 3 subsequence; folder matches add 4 at the call site.
-fn match_term(haystack: &str, needle: &str) -> Option<TermMatch> {
-    if haystack.is_empty() {
+fn match_term(haystack: &str, needle_lower: &str) -> Option<TermMatch> {
+    if haystack.is_empty() || needle_lower.is_empty() {
         return None;
     }
-    let needle_lower: String = needle.chars().flat_map(char::to_lowercase).collect();
-    if needle_lower.is_empty() {
-        return None;
+    if haystack.is_ascii() {
+        if !needle_lower.is_ascii() {
+            return None;
+        }
+        return match_ascii(haystack.as_bytes(), needle_lower.as_bytes());
     }
     let (lower, offsets) = lowercase_with_offsets(haystack);
     let mut best: Option<(u32, Range<usize>)> = None;
     let mut search_start = 0;
-    while let Some(pos) = lower[search_start..].find(&needle_lower) {
+    while let Some(pos) = lower[search_start..].find(needle_lower) {
         let start = search_start + pos;
         let end = start + needle_lower.len();
         let original_start = offsets[start].start;
@@ -304,7 +328,66 @@ fn match_term(haystack: &str, needle: &str) -> Option<TermMatch> {
             ranges: vec![range],
         });
     }
-    subsequence_match(haystack, &needle_lower)
+    subsequence_match(haystack, needle_lower)
+}
+
+fn match_ascii(haystack: &[u8], needle: &[u8]) -> Option<TermMatch> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut best: Option<(u32, Range<usize>)> = None;
+    for start in 0..=last_start {
+        if !haystack[start..start + needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+        {
+            continue;
+        }
+        let score = if start == 0 {
+            0
+        } else if !haystack[start - 1].is_ascii_alphanumeric() {
+            1
+        } else {
+            2
+        };
+        let range = start..start + needle.len();
+        if score <= 1 {
+            return Some(TermMatch {
+                score,
+                ranges: vec![range],
+            });
+        }
+        if best.is_none() {
+            best = Some((score, range));
+        }
+    }
+    if let Some((score, range)) = best {
+        return Some(TermMatch {
+            score,
+            ranges: vec![range],
+        });
+    }
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    for (offset, byte) in haystack.iter().enumerate() {
+        if index < needle.len() && byte.eq_ignore_ascii_case(&needle[index]) {
+            ranges.push(offset..offset + 1);
+            index += 1;
+            if index == needle.len() {
+                break;
+            }
+        }
+    }
+    if index == needle.len() {
+        Some(TermMatch {
+            score: 3,
+            ranges: merge_ranges(ranges),
+        })
+    } else {
+        None
+    }
 }
 
 fn boundary_score(haystack: &str, start: usize) -> u32 {

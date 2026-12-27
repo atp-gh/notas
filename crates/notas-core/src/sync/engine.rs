@@ -187,7 +187,8 @@ struct SyncPass {
     manifest_base: Manifest,
     version: Option<UpdateVersion>,
     new_manifest: Manifest,
-    new_cache: BTreeMap<String, CachedFile>,
+    /// Fingerprint already verified for the unchanged encrypted manifest.
+    known_fingerprint: Option<String>,
     downloads: BTreeMap<String, String>,
     deletes: Vec<String>,
     conflict_writes: Vec<(String, String, Vec<u8>)>,
@@ -651,11 +652,12 @@ async fn prepare_pass(
     let fresh = state.vault_id.is_none() && state.base.is_empty() && state.last_synced_at.is_none();
     let (local_hashes, local_sizes) = scan_local(options.vault_root, &mut state.files)?;
     let remote = client::fetch_manifest(store, options.prefix).await?;
-    let (manifest_base, version) = match remote {
+    let (manifest_base, version, known_fingerprint) = match remote {
         Some((bytes, version)) => {
             let (manifest, remote_context) = decode_remote_manifest(&bytes, options.security)?;
             validate_manifest(&manifest)?;
-            negotiate_state(state, &manifest, remote_context, options.security, fresh)?;
+            let known_fingerprint =
+                negotiate_state(state, &manifest, remote_context, options.security, fresh)?;
             match &state.vault_id {
                 Some(local_id) if local_id != &manifest.vault_id => {
                     return Err(SyncError::VaultIdMismatch {
@@ -666,7 +668,7 @@ async fn prepare_pass(
                 Some(_) => {}
                 None => state.vault_id = Some(manifest.vault_id.clone()),
             }
-            (manifest, Some(version))
+            (manifest, Some(version), known_fingerprint)
         }
         None => {
             if let Some(security) = options.security {
@@ -697,6 +699,7 @@ async fn prepare_pass(
                         security.device_identity().clone(),
                     ),
                     None,
+                    None,
                 )
             } else {
                 if state.protocol_version == ENCRYPTED_MANIFEST_SCHEMA_VERSION {
@@ -710,12 +713,40 @@ async fn prepare_pass(
                     .clone()
                     .unwrap_or_else(|| Uuid::now_v7().to_string());
                 state.vault_id = Some(vault_id.clone());
-                (Manifest::new(vault_id), None)
+                (Manifest::new(vault_id), None, None)
             }
         }
     };
 
     let manifest_missing = version.is_none();
+    if !manifest_missing
+        && local_hashes == state.base
+        && !manifest_base.has_expired_tombstones(options.now)
+        && manifest_base.matches_active(&state.base)
+    {
+        let active_entries = manifest_base.active_count();
+        return Ok(SyncPass {
+            planned_at: options.now,
+            prior_vault_id,
+            prior_last_synced_at,
+            local_hashes,
+            local_sizes,
+            manifest_base: Manifest::new(""),
+            version,
+            new_manifest: manifest_base,
+            known_fingerprint,
+            downloads: BTreeMap::new(),
+            deletes: Vec::new(),
+            conflict_writes: Vec::new(),
+            uploads: BTreeMap::new(),
+            deletions: Vec::new(),
+            report: SyncReport {
+                active_entries,
+                ..SyncReport::default()
+            },
+        });
+    }
+
     let mut new_manifest = manifest_base.clone();
     new_manifest.prune_tombstones(options.now);
     let mut pass = SyncPass {
@@ -727,7 +758,7 @@ async fn prepare_pass(
         manifest_base,
         version,
         new_manifest,
-        new_cache: state.files.clone(),
+        known_fingerprint,
         downloads: BTreeMap::new(),
         deletes: Vec::new(),
         conflict_writes: Vec::new(),
@@ -738,14 +769,47 @@ async fn prepare_pass(
 
     if manifest_missing {
         // A missing manifest is never evidence that local files were deleted remotely.
-        let paths: Vec<String> = pass.local_hashes.keys().cloned().collect();
-        for path in paths {
-            let hash = pass.local_hashes[&path].clone();
-            let size = pass.local_sizes.get(&path).copied().unwrap_or(0);
-            pass.plan_upload(&path, &hash, size, options.device_id);
+        let local_hashes = std::mem::take(&mut pass.local_hashes);
+        let local_sizes = std::mem::take(&mut pass.local_sizes);
+        for (path, hash) in &local_hashes {
+            let size = local_sizes.get(path).copied().unwrap_or(0);
+            pass.plan_upload(path, hash, size, options.device_id);
         }
-        pass.report.initialized_empty = pass.local_hashes.is_empty();
+        pass.report.initialized_empty = local_hashes.is_empty();
+        pass.local_hashes = local_hashes;
+        pass.local_sizes = local_sizes;
     } else {
+        enum Change {
+            DeleteLocal {
+                path: String,
+                keep_manifest_entry: bool,
+            },
+            Upload {
+                path: String,
+                hash: String,
+                size: u64,
+                kept: bool,
+            },
+            Conflict {
+                path: String,
+                hash: String,
+                bytes: Vec<u8>,
+                remote_hash: String,
+            },
+            Tombstone(String),
+            DownloadKeep {
+                path: String,
+                hash: String,
+            },
+            Download {
+                path: String,
+                hash: String,
+            },
+            RemoveStale {
+                path: String,
+            },
+        }
+
         let mut taken: BTreeSet<String> = BTreeSet::new();
         taken.extend(pass.local_hashes.keys().cloned());
         taken.extend(state.base.keys().cloned());
@@ -756,120 +820,177 @@ async fn prepare_pass(
         paths.extend(state.base.keys().cloned());
         paths.extend(pass.new_manifest.entries.keys().cloned());
 
-        for path in paths {
-            let local = pass.local_hashes.get(&path).cloned();
-            let base = state.base.get(&path).cloned();
-            let remote_entry = pass.new_manifest.entries.get(&path).cloned();
+        let mut changes = Vec::new();
+        for path in &paths {
+            let local = pass.local_hashes.get(path);
+            let base = state.base.get(path);
+            let remote_entry = pass.new_manifest.entries.get(path);
             let remote_active = remote_entry
-                .as_ref()
                 .filter(|entry| !entry.is_tombstone())
-                .map(|entry| entry.hash.clone());
-            let local_size = pass.local_sizes.get(&path).copied().unwrap_or(0);
+                .map(|entry| entry.hash.as_str());
+            let local_size = pass.local_sizes.get(path).copied().unwrap_or(0);
 
             match (local, base) {
                 // Local unchanged since the last successful sync.
                 (Some(local_hash), Some(base_hash)) if local_hash == base_hash => {
                     match remote_active {
                         Some(remote_hash) if remote_hash == local_hash => {}
-                        Some(remote_hash) => pass.plan_download(path.clone(), remote_hash),
+                        Some(remote_hash) => changes.push(Change::Download {
+                            path: path.clone(),
+                            hash: remote_hash.to_string(),
+                        }),
                         None => {
-                            pass.deletes.push(path.clone());
-                            pass.report.deleted_local += 1;
-                            pass.report.deleted_local_paths.push(path.clone());
-                            pass.deletions.push(PlannedDeletion {
+                            let keep_manifest_entry =
+                                remote_entry.is_some_and(ManifestEntry::is_tombstone);
+                            changes.push(Change::DeleteLocal {
                                 path: path.clone(),
-                                direction: DeletionDirection::Local,
+                                keep_manifest_entry,
                             });
-                            if !remote_entry
-                                .as_ref()
-                                .is_some_and(ManifestEntry::is_tombstone)
-                            {
-                                pass.new_manifest.entries.remove(&path);
-                            }
                         }
                     }
                 }
                 // Local changed (or is a new local file).
-                (Some(local_hash), base) => match remote_active {
-                    Some(remote_hash) if remote_hash == local_hash => {}
-                    Some(remote_hash) if base.as_deref() == Some(remote_hash.as_str()) => {
-                        pass.plan_upload(&path, &local_hash, local_size, options.device_id);
-                    }
-                    Some(remote_hash) => {
-                        // Keep the remote version at the original path and preserve local content
-                        // in an ordinary, persistent conflict copy.
-                        let local_bytes =
-                            read_local_verified(options.vault_root, &path, &local_hash)?;
-                        let conflict_path =
-                            conflict_copy_rel_path(&path, options.device_id, options.now, &taken);
-                        taken.insert(conflict_path.clone());
-                        let conflict_size = local_bytes.len() as u64;
-                        let upload_key = if pass.new_manifest.schema_version
-                            == ENCRYPTED_MANIFEST_SCHEMA_VERSION
-                        {
-                            conflict_path.clone()
-                        } else {
-                            local_hash.clone()
-                        };
-                        pass.uploads.entry(upload_key).or_insert_with(|| {
-                            UploadSource::bytes(&conflict_path, &local_hash, local_bytes.clone())
-                        });
-                        pass.new_manifest.entries.insert(
-                            conflict_path.clone(),
-                            ManifestEntry::active(
-                                local_hash.clone(),
-                                conflict_size,
-                                options.now,
-                                options.device_id,
-                            ),
-                        );
-                        pass.conflict_writes.push((
-                            conflict_path.clone(),
-                            local_hash.clone(),
-                            local_bytes,
-                        ));
-                        pass.report.conflicts += 1;
-                        pass.report.conflict_paths.push(conflict_path);
-                        pass.plan_download(path.clone(), remote_hash);
-                    }
-                    None => {
-                        pass.plan_upload(&path, &local_hash, local_size, options.device_id);
-                        if base.is_some() {
-                            // An edit raced a remote deletion and wins without confirmation.
-                            pass.plan_kept(&path);
+                (Some(local_hash), base) => {
+                    let base_is_some = base.is_some();
+                    match remote_active {
+                        Some(remote_hash) if remote_hash == local_hash => {}
+                        Some(remote_hash) if base.is_some_and(|hash| hash == remote_hash) => {
+                            changes.push(Change::Upload {
+                                path: path.clone(),
+                                hash: local_hash.clone(),
+                                size: local_size,
+                                kept: false,
+                            });
                         }
+                        Some(remote_hash) => {
+                            // Keep the remote version at the original path and preserve local
+                            // content in an ordinary, persistent conflict copy.
+                            let bytes = read_local_verified(options.vault_root, path, local_hash)?;
+                            changes.push(Change::Conflict {
+                                path: path.clone(),
+                                hash: local_hash.clone(),
+                                bytes,
+                                remote_hash: remote_hash.to_string(),
+                            });
+                        }
+                        None => changes.push(Change::Upload {
+                            path: path.clone(),
+                            hash: local_hash.clone(),
+                            size: local_size,
+                            // An edit raced a remote deletion and wins without confirmation.
+                            kept: base_is_some,
+                        }),
                     }
-                },
+                }
                 // Locally deleted since the last successful sync.
                 (None, Some(base_hash)) => match remote_active {
                     Some(remote_hash) if remote_hash == base_hash => {
-                        pass.new_manifest.entries.insert(
-                            path.clone(),
-                            ManifestEntry::tombstone(options.now, options.device_id),
-                        );
-                        pass.report.tombstoned += 1;
-                        pass.report.tombstoned_paths.push(path.clone());
-                        pass.deletions.push(PlannedDeletion {
-                            path: path.clone(),
-                            direction: DeletionDirection::Remote,
-                        });
+                        changes.push(Change::Tombstone(path.clone()));
                     }
-                    Some(remote_hash) => {
-                        // A remote edit beats a local deletion and is restored automatically.
-                        pass.plan_download(path.clone(), remote_hash);
-                        pass.plan_kept(&path);
-                    }
+                    Some(remote_hash) => changes.push(Change::DownloadKeep {
+                        path: path.clone(),
+                        hash: remote_hash.to_string(),
+                    }),
                     None => {
                         if remote_entry.is_none() {
-                            pass.new_manifest.entries.remove(&path);
+                            changes.push(Change::RemoveStale { path: path.clone() });
                         }
                     }
                 },
                 // Never seen locally.
                 (None, None) => {
                     if let Some(remote_hash) = remote_active {
-                        pass.plan_download(path.clone(), remote_hash);
+                        changes.push(Change::Download {
+                            path: path.clone(),
+                            hash: remote_hash.to_string(),
+                        });
                     }
+                }
+            }
+        }
+
+        for change in changes {
+            match change {
+                Change::DeleteLocal {
+                    path,
+                    keep_manifest_entry,
+                } => {
+                    pass.deletes.push(path.clone());
+                    pass.report.deleted_local += 1;
+                    pass.report.deleted_local_paths.push(path.clone());
+                    pass.deletions.push(PlannedDeletion {
+                        path: path.clone(),
+                        direction: DeletionDirection::Local,
+                    });
+                    if !keep_manifest_entry {
+                        pass.new_manifest.entries.remove(&path);
+                    }
+                }
+                Change::Upload {
+                    path,
+                    hash,
+                    size,
+                    kept,
+                } => {
+                    pass.plan_upload(&path, &hash, size, options.device_id);
+                    if kept {
+                        pass.plan_kept(&path);
+                    }
+                }
+                Change::Conflict {
+                    path,
+                    hash,
+                    bytes,
+                    remote_hash,
+                } => {
+                    let conflict_path =
+                        conflict_copy_rel_path(&path, options.device_id, options.now, &taken);
+                    taken.insert(conflict_path.clone());
+                    let conflict_size = bytes.len() as u64;
+                    let upload_key =
+                        if pass.new_manifest.schema_version == ENCRYPTED_MANIFEST_SCHEMA_VERSION {
+                            conflict_path.clone()
+                        } else {
+                            hash.clone()
+                        };
+                    pass.uploads.entry(upload_key).or_insert_with(|| {
+                        UploadSource::bytes(&conflict_path, &hash, bytes.clone())
+                    });
+                    pass.new_manifest.entries.insert(
+                        conflict_path.clone(),
+                        ManifestEntry::active(
+                            hash.clone(),
+                            conflict_size,
+                            options.now,
+                            options.device_id,
+                        ),
+                    );
+                    pass.conflict_writes
+                        .push((conflict_path.clone(), hash, bytes));
+                    pass.report.conflicts += 1;
+                    pass.report.conflict_paths.push(conflict_path);
+                    pass.plan_download(path, remote_hash);
+                }
+                Change::Tombstone(path) => {
+                    pass.new_manifest.entries.insert(
+                        path.clone(),
+                        ManifestEntry::tombstone(options.now, options.device_id),
+                    );
+                    pass.report.tombstoned += 1;
+                    pass.report.tombstoned_paths.push(path.clone());
+                    pass.deletions.push(PlannedDeletion {
+                        path,
+                        direction: DeletionDirection::Remote,
+                    });
+                }
+                Change::DownloadKeep { path, hash } => {
+                    // A remote edit beats a local deletion and is restored automatically.
+                    pass.plan_download(path.clone(), hash);
+                    pass.plan_kept(&path);
+                }
+                Change::Download { path, hash } => pass.plan_download(path, hash),
+                Change::RemoveStale { path } => {
+                    pass.new_manifest.entries.remove(&path);
                 }
             }
         }
@@ -962,23 +1083,22 @@ async fn execute_pass(
     // Conflict copies come first so concurrent local content survives any later failure.
     for (conflict_path, hash, bytes) in &pass.conflict_writes {
         vault::atomic_write_bytes(options.vault_root, conflict_path, bytes)?;
-        pass.new_cache.insert(
+        state.files.insert(
             conflict_path.clone(),
             cached_file_for_bytes(options.vault_root, conflict_path, hash)?,
         );
     }
     for (path, hash, bytes) in &download_bytes {
         vault::atomic_write_bytes(options.vault_root, path, bytes)?;
-        pass.new_cache.insert(
+        state.files.insert(
             path.clone(),
             cached_file_for_bytes(options.vault_root, path, hash)?,
         );
     }
     for path in &pass.deletes {
         vault::remove_note(options.vault_root, path)?;
-        pass.new_cache.remove(path);
+        state.files.remove(path);
     }
-    state.files = std::mem::take(&mut pass.new_cache);
 
     if pass.report.manifest_written {
         let manifest_bytes = encode_manifest_for_storage(&pass.new_manifest, options.security)?;
@@ -1000,11 +1120,21 @@ async fn execute_pass(
     state.manifest_revision = pass.new_manifest.revision;
     state.manifest_fingerprint =
         if pass.new_manifest.schema_version == ENCRYPTED_MANIFEST_SCHEMA_VERSION {
-            Some(manifest_fingerprint(&pass.new_manifest)?)
+            if !pass.report.manifest_written {
+                if let Some(fingerprint) = pass.known_fingerprint.take() {
+                    Some(fingerprint)
+                } else {
+                    Some(manifest_fingerprint(&pass.new_manifest)?)
+                }
+            } else {
+                Some(manifest_fingerprint(&pass.new_manifest)?)
+            }
         } else {
             None
         };
-    state.base = pass.new_manifest.active_entries();
+    if !pass.new_manifest.matches_active(&state.base) {
+        state.base = pass.new_manifest.active_entries();
+    }
     state.last_synced_at = Some(options.now);
     save_sync_state(options.state_path, state)?;
     Ok(Execution::Completed(pass.report))
@@ -1291,12 +1421,12 @@ fn negotiate_state(
     remote_context: Option<CryptoContext>,
     security: Option<&VaultSecrets>,
     fresh: bool,
-) -> Result<(), SyncError> {
+) -> Result<Option<String>, SyncError> {
     let Some(context) = remote_context else {
         if state.protocol_version != MANIFEST_SCHEMA_VERSION {
             return Err(SyncError::EncryptionRequired);
         }
-        return Ok(());
+        return Ok(None);
     };
     if manifest.revision < state.manifest_revision {
         return Err(SyncError::ManifestRollback {
@@ -1304,14 +1434,18 @@ fn negotiate_state(
             local: state.manifest_revision,
         });
     }
+    let mut verified_fingerprint = None;
     if manifest.revision == state.manifest_revision
         && let Some(expected) = state.manifest_fingerprint.as_deref()
-        && manifest_fingerprint(manifest)? != expected
     {
-        return Err(SyncError::ManifestRollback {
-            remote: manifest.revision,
-            local: state.manifest_revision,
-        });
+        let actual = manifest_fingerprint(manifest)?;
+        if actual != expected {
+            return Err(SyncError::ManifestRollback {
+                remote: manifest.revision,
+                local: state.manifest_revision,
+            });
+        }
+        verified_fingerprint = Some(actual);
     }
     if state.protocol_version == MANIFEST_SCHEMA_VERSION && !fresh {
         return Err(SyncError::ProtocolMismatch {
@@ -1336,7 +1470,7 @@ fn negotiate_state(
     state.key_generation = context.key_generation;
     state.keyset_id = Some(context.keyset_id);
     state.device_alias = security.map(|security| security.device_identity().alias.clone());
-    Ok(())
+    Ok(verified_fingerprint)
 }
 
 pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), SyncError> {
@@ -1373,9 +1507,9 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), SyncError> {
         ));
     }
     for (path, entry) in &manifest.entries {
-        vault::validate_rel_path(path).map_err(|error| {
-            SyncError::InvalidManifest(format!("invalid path {path:?}: {error}"))
-        })?;
+        if !vault::is_valid_rel_path(path) {
+            return Err(SyncError::InvalidManifest(format!("invalid path {path:?}")));
+        }
         if !entry.is_tombstone()
             && (entry.hash.len() != 64 || !entry.hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {

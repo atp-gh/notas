@@ -2330,16 +2330,24 @@ async fn bench_app_budgets(cx: &mut TestAppContext) {
         assert_eq!(state.notes.len(), 10_001);
     });
 
-    let open_start = Instant::now();
+    let open_dispatch_start = Instant::now();
     cx.update_window(handle, |_, window, cx| {
         app.update(cx, |app, cx| {
             assert!(app.open_note("Big.md", None, window, cx));
         });
+    })
+    .unwrap();
+    let open_1mb_dispatch_ms = open_dispatch_start.elapsed().as_secs_f64() * 1000.0;
+    let open_render_start = Instant::now();
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
     })
     .unwrap();
+    let open_1mb_render_ms = open_render_start.elapsed().as_secs_f64() * 1000.0;
+    let open_settle_start = Instant::now();
     flush(cx);
-    let open_1mb_ms = open_start.elapsed().as_secs_f64() * 1000.0;
+    let open_1mb_settle_ms = open_settle_start.elapsed().as_secs_f64() * 1000.0;
+    let open_1mb_ms = open_dispatch_start.elapsed().as_secs_f64() * 1000.0;
 
     // Keystroke to rendered frame.
     let mut keystrokes = Vec::new();
@@ -2414,13 +2422,42 @@ async fn bench_app_budgets(cx: &mut TestAppContext) {
     let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
     assert!(!hits.is_empty());
 
+    // Incremental fuzzy title search over the 10k-note in-memory list, as typed into the palette.
+    let title_query = "folder-199 note-49";
+    let mut title_search = Vec::new();
+    for length in 1..=title_query.len() {
+        let query = &title_query[..length];
+        let start = Instant::now();
+        cx.read(|app_cx| {
+            let state = app.read(app_cx);
+            let hits =
+                crate::search::fuzzy_title_hits(&state.notes, &state.non_utf8_notes, query, 50);
+            assert!(!hits.is_empty());
+        });
+        title_search.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let common_start = Instant::now();
+    cx.read(|app_cx| {
+        let state = app.read(app_cx);
+        let hits = crate::search::fuzzy_title_hits(&state.notes, &state.non_utf8_notes, "note", 50);
+        assert_eq!(hits.len(), 50);
+    });
+    let title_search_common_ms = common_start.elapsed().as_secs_f64() * 1000.0;
+    title_search.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let title_search_p95_ms = percentile(&title_search, 0.95);
+
     println!("bench_app cold_start_ms={cold_start_ms:.1}");
     println!("bench_app open_1mb_ms={open_1mb_ms:.1}");
+    println!("bench_app open_1mb_dispatch_ms={open_1mb_dispatch_ms:.1}");
+    println!("bench_app open_1mb_render_ms={open_1mb_render_ms:.1}");
+    println!("bench_app open_1mb_settle_ms={open_1mb_settle_ms:.1}");
     println!("bench_app keystroke_p95_ms={keystroke_p95_ms:.2}");
     println!("bench_app preview_dispatch_p95_ms={preview_dispatch_p95_ms:.2}");
     println!("bench_app preview_parse_ms={preview_parse_ms:.1}");
     println!("bench_app index_sync_ms={index_sync_ms:.1}");
     println!("bench_app search_ms={search_ms:.2}");
+    println!("bench_app title_search_p95_ms={title_search_p95_ms:.2}");
+    println!("bench_app title_search_common_ms={title_search_common_ms:.2}");
     println!("bench_app rss_mb={:.1}", rss_megabytes());
 
     // Keep the vault path referenced so the tempdir outlives the app.
@@ -4988,4 +5025,51 @@ async fn bench_mermaid_typing(cx: &mut TestAppContext) {
         let (p50, p95) = typing_frames(cx, language).await;
         println!("typing above {language} blocks: p50 {p50:.2} ms, p95 {p95:.2} ms");
     }
+}
+
+#[gpui_kit::test]
+async fn source_mode_defers_hidden_preview_until_shown(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let content = (0..20)
+        .map(|index| format!("## Section {index}\n\nParagraph {index}.\n\n"))
+        .collect::<String>();
+    let (handle, app) =
+        launch_note(cx, &temp, &[("Deferred.md", &content)], ViewMode::Source).await;
+
+    let preview = app.read_with(cx, |app, cx| {
+        let note = app.current.as_ref().unwrap();
+        assert_eq!(note.preview_applied_revision, None);
+        assert!(!note.preview.read(cx).is_parsing());
+        assert_eq!(note.preview.read(cx).rendered_text().source(), "");
+        note.preview.clone()
+    });
+
+    cx.update_window(handle, |_, window, cx| window.input("x", cx))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx)
+                .current
+                .as_ref()
+                .unwrap()
+                .preview_applied_revision,
+            None
+        );
+        assert_eq!(preview.read(cx).rendered_text().source(), "");
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.set_mode(ViewMode::Split, window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let expected = current_editor_value(cx, &app);
+    assert!(expected.contains('x'));
+    cx.read(|cx| {
+        let note = app.read(cx).current.as_ref().unwrap();
+        assert_eq!(note.preview_applied_revision, Some(note.preview_revision));
+        assert_eq!(note.preview.read(cx).rendered_text().source(), expected);
+    });
 }

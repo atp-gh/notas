@@ -93,22 +93,28 @@ pub fn is_markdown_filename(name: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
+/// Whether a vault-relative path is valid without allocating a platform path.
+///
+/// Rejects empty paths, absolute paths, `.`/`..` components, backslashes, NUL bytes,
+/// and hidden components.
+pub fn is_valid_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    rel.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != ".." && !is_hidden_name(part))
+}
+
 /// Validate a vault-relative path and convert it to a platform path.
 ///
 /// Rejects empty paths, absolute paths, `.`/`..` components, backslashes, NUL bytes,
 /// and hidden components.
 pub fn validate_rel_path(rel: &str) -> Result<PathBuf> {
-    if rel.is_empty() {
-        return Err(VaultError::InvalidPath("empty path".into()));
-    }
-    if rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+    if !is_valid_rel_path(rel) {
         return Err(VaultError::InvalidPath(rel.to_string()));
     }
     let mut path = PathBuf::new();
     for part in rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." || is_hidden_name(part) {
-            return Err(VaultError::InvalidPath(rel.to_string()));
-        }
         path.push(part);
     }
     Ok(path)
@@ -170,18 +176,12 @@ fn scan_internal(root: &Path, notes_only: bool) -> Result<(Vec<FileEntry>, Vec<S
 
     while let Some((dir_abs, dir_rel)) = pending.pop() {
         let entries = fs::read_dir(&dir_abs).map_err(|error| io_error(&dir_abs, error))?;
-        let mut children = Vec::new();
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(io_error(&dir_abs, error)),
             };
-            children.push(entry);
-        }
-        children.sort_by_key(|entry| entry.file_name());
-
-        for entry in children {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
@@ -256,19 +256,18 @@ pub fn scan_vault(root: &Path) -> Result<VaultSnapshot> {
 
 /// Read a note as UTF-8.
 pub fn read_note(root: &Path, rel: &str) -> Result<String> {
-    validate_rel_path(rel)?;
+    let rel_path = validate_rel_path(rel)?;
     if !is_markdown_filename(rel.rsplit('/').next().unwrap_or(rel)) {
         return Err(VaultError::NotANote(rel.to_string()));
     }
-    let abs = resolve_rel(root, rel)?;
+    let abs = root.join(rel_path);
     let bytes = fs::read(&abs).map_err(|error| io_error(&abs, error))?;
     String::from_utf8(bytes).map_err(|_| VaultError::NotUtf8(rel.to_string()))
 }
 
 /// Read a note's raw bytes without requiring UTF-8.
 pub fn read_note_bytes(root: &Path, rel: &str) -> Result<Vec<u8>> {
-    validate_rel_path(rel)?;
-    let abs = resolve_rel(root, rel)?;
+    let abs = root.join(validate_rel_path(rel)?);
     fs::read(&abs).map_err(|error| io_error(&abs, error))
 }
 
@@ -639,15 +638,24 @@ where
     deleter(&abs)
 }
 
+/// Extract a borrowed display title from a note's relative path.
+pub fn note_title_ref(rel: &str) -> &str {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let bytes = name.as_bytes();
+    if bytes.len() >= 3
+        && bytes[bytes.len() - 3] == b'.'
+        && bytes[bytes.len() - 2].eq_ignore_ascii_case(&b'm')
+        && bytes[bytes.len() - 1].eq_ignore_ascii_case(&b'd')
+    {
+        &name[..name.len() - 3]
+    } else {
+        name
+    }
+}
+
 /// Extract a display title from a note's relative path.
 pub fn note_title(rel: &str) -> String {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".md") {
-        name[..name.len() - 3].to_string()
-    } else {
-        name.to_string()
-    }
+    note_title_ref(rel).to_string()
 }
 
 /// Current modification time helper used by the file cache.

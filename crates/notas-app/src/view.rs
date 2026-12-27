@@ -283,6 +283,15 @@ impl NotasApp {
         }
         self.mode = mode;
         self.sync_preview_zoom();
+        if mode != ViewMode::Source {
+            let revision = self.current.as_ref().and_then(|note| {
+                (note.preview_applied_revision != Some(note.preview_revision))
+                    .then_some(note.preview_revision)
+            });
+            if let Some(revision) = revision {
+                self.apply_preview_update(revision, cx);
+            }
+        }
         self.scroll_sync = ScrollSyncState {
             suppress_until: Some(
                 std::time::Instant::now() + std::time::Duration::from_millis(SCROLL_SUPPRESS_MS),
@@ -1137,20 +1146,22 @@ impl NotasApp {
         let toolbar = self.render_toolbar(window, cx);
         let content: AnyElement = match self.current.as_ref() {
             Some(note) => {
-                let editor = self.render_editor_pane(note, cx);
-                let preview = self.render_preview(note, cx);
                 let body: AnyElement = match self.mode {
-                    ViewMode::Source => editor,
-                    ViewMode::Preview => preview,
-                    ViewMode::Split => h_flex()
-                        .items_stretch()
-                        .size_full()
-                        .min_h_0()
-                        .min_w_0()
-                        .child(div().flex_1().min_w_0().min_h_0().h_full().child(editor))
-                        .child(div().w(px(1.)).h_full().bg(cx.theme().border))
-                        .child(div().flex_1().min_w_0().min_h_0().h_full().child(preview))
-                        .into_any_element(),
+                    ViewMode::Source => self.render_editor_pane(note, cx),
+                    ViewMode::Preview => self.render_preview(note, cx),
+                    ViewMode::Split => {
+                        let editor = self.render_editor_pane(note, cx);
+                        let preview = self.render_preview(note, cx);
+                        h_flex()
+                            .items_stretch()
+                            .size_full()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(div().flex_1().min_w_0().min_h_0().h_full().child(editor))
+                            .child(div().w(px(1.)).h_full().bg(cx.theme().border))
+                            .child(div().flex_1().min_w_0().min_h_0().h_full().child(preview))
+                            .into_any_element()
+                    }
                 };
                 v_flex()
                     .size_full()

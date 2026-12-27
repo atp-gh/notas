@@ -64,6 +64,8 @@ pub(crate) const SCROLL_SUPPRESS_MS: u64 = 130;
 const SETTINGS_DIALOG_CHROME: Pixels = px(168.);
 const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 const SIDEBAR_MAX_WIDTH: f32 = 520.0;
+/// Above this size, skip editor syntax highlighting so opening a very large note stays bounded.
+const EDITOR_HIGHLIGHT_MAX_BYTES: usize = 512 * 1024;
 
 pub(crate) struct OpenVault {
     pub(crate) root: PathBuf,
@@ -80,6 +82,8 @@ pub(crate) struct OpenNote {
     pub(crate) deleted_on_disk: bool,
     pub(crate) last_saved_hash: String,
     pub(crate) preview_revision: u64,
+    /// Revision last handed to the preview; `None` while the hidden preview is deferred.
+    pub(crate) preview_applied_revision: Option<u64>,
     pub(crate) save_revision: u64,
     pub(crate) _editor_subscription: Subscription,
 }
@@ -238,20 +242,40 @@ struct FolderNode {
     notes: Vec<(String, String, bool)>,
 }
 
+fn cmp_case_insensitive(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut left = left.chars().flat_map(char::to_lowercase);
+    let mut right = right.chars().flat_map(char::to_lowercase);
+    loop {
+        match (left.next(), right.next()) {
+            (Some(left), Some(right)) => match left.cmp(&right) {
+                std::cmp::Ordering::Equal => {}
+                order => return order,
+            },
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
+}
+
 fn tree_items_from_nodes(
-    node: &FolderNode,
+    node: FolderNode,
     prefix: &str,
     collapsed: &BTreeSet<String>,
 ) -> Vec<TreeItem> {
-    let mut items = Vec::new();
-    for (name, child) in &node.subfolders {
+    let FolderNode {
+        subfolders,
+        mut notes,
+    } = node;
+    let mut items = Vec::with_capacity(subfolders.len() + notes.len());
+    for (name, child) in subfolders {
         let rel = if prefix.is_empty() {
             name.clone()
         } else {
             format!("{prefix}/{name}")
         };
         let children = tree_items_from_nodes(child, &rel, collapsed);
-        let mut item = TreeItem::new(rel.clone(), name.clone())
+        let mut item = TreeItem::new(rel.clone(), name)
             .folder(true)
             .expanded(!collapsed.contains(&rel));
         if !children.is_empty() {
@@ -259,11 +283,8 @@ fn tree_items_from_nodes(
         }
         items.push(item);
     }
-    let mut notes = node.notes.clone();
-    notes.sort_by(|a, b| {
-        a.1.to_lowercase()
-            .cmp(&b.1.to_lowercase())
-            .then(a.0.cmp(&b.0))
+    notes.sort_by(|left, right| {
+        cmp_case_insensitive(&left.1, &right.1).then_with(|| left.0.cmp(&right.0))
     });
     for (rel, label, disabled) in notes {
         let item = TreeItem::new(rel, label);
@@ -941,14 +962,18 @@ impl NotasApp {
             let mut node = &mut root;
             if let Some(dir) = dir {
                 for part in dir.split('/') {
-                    node = node.subfolders.entry(part.to_string()).or_default();
+                    if !node.subfolders.contains_key(part) {
+                        node.subfolders
+                            .insert(part.to_string(), FolderNode::default());
+                    }
+                    node = node.subfolders.get_mut(part).expect("folder node exists");
                 }
             }
             let label = vault::note_title(&note.rel_path);
             let disabled = self.non_utf8_notes.contains(&note.rel_path);
             node.notes.push((note.rel_path.clone(), label, disabled));
         }
-        let items = tree_items_from_nodes(&root, "", &self.collapsed_dirs);
+        let items = tree_items_from_nodes(root, "", &self.collapsed_dirs);
         self.tree_state
             .update(cx, |state, cx| state.set_items(items.clone(), cx));
         let selected_id = previous_selection
@@ -994,9 +1019,9 @@ impl NotasApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
+        let highlight = content.len() <= EDITOR_HIGHLIGHT_MAX_BYTES;
         cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("markdown")
+            let state = EditorState::new(window, cx)
                 .soft_wrap(true)
                 .line_number(false)
                 .folding(false)
@@ -1005,8 +1030,13 @@ impl NotasApp {
                     hard_tabs: false,
                 })
                 .auto_close(false)
-                .smart_indent(false)
-                .default_value(content)
+                .smart_indent(false);
+            let state = if highlight {
+                state.language("markdown")
+            } else {
+                state
+            };
+            state.default_value(content)
         })
     }
 
@@ -1067,9 +1097,11 @@ impl NotasApp {
             }
         };
 
+        let defer_preview = self.mode == ViewMode::Source && goto_offset.is_none();
         let editor = Self::create_editor(&content, window, cx);
         let preview = cx.new(|cx| {
-            TextViewState::markdown(&content, cx)
+            let initial = if defer_preview { "" } else { content.as_str() };
+            TextViewState::markdown(initial, cx)
                 .scrollable(true)
                 .hit_testable(true)
         });
@@ -1096,6 +1128,7 @@ impl NotasApp {
             deleted_on_disk: false,
             last_saved_hash: hash,
             preview_revision: 0,
+            preview_applied_revision: (!defer_preview).then_some(0),
             save_revision: 0,
             _editor_subscription: subscription,
         });
@@ -1129,12 +1162,7 @@ impl NotasApp {
         let preview = note.preview.clone();
         let mut clamped = offset;
         editor.update(cx, |state, cx| {
-            let source = state.value();
-            let len = source.len();
-            let mut safe = offset.min(len);
-            while safe > 0 && !source.is_char_boundary(safe) {
-                safe -= 1;
-            }
+            let safe = clamp_editor_offset(state, offset);
             clamped = safe;
             state.set_selected_range(safe..safe, cx);
             scroll_editor_to_source_offset(state, safe, cx);
@@ -1162,6 +1190,7 @@ impl NotasApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let refresh_preview = self.mode != ViewMode::Source;
         let Some(note) = self.current.as_mut() else {
             return;
         };
@@ -1185,14 +1214,16 @@ impl NotasApp {
             self.scroll_sync.last_position = editor_offset_position(state, caret);
         }
 
-        // Debounced preview refresh.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(PREVIEW_DEBOUNCE_MS))
-                .await;
-            let _ = this.update(cx, |app, cx| app.apply_preview_update(preview_revision, cx));
-        })
-        .detach();
+        // Debounced preview refresh; the hidden preview is refreshed when shown.
+        if refresh_preview {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(PREVIEW_DEBOUNCE_MS))
+                    .await;
+                let _ = this.update(cx, |app, cx| app.apply_preview_update(preview_revision, cx));
+            })
+            .detach();
+        }
 
         // Debounced autosave.
         cx.spawn(async move |this, cx| {
@@ -1224,8 +1255,8 @@ impl NotasApp {
             selection,
         } = {
             let state = editor.read(cx);
-            let source = state.value();
-            markdown_edit(source.as_ref(), state.selected_range(), format)
+            let source = state.text().to_string();
+            markdown_edit(&source, state.selected_range(), format)
         };
         editor.update(cx, |state, cx| {
             state.set_selected_range(range, cx);
@@ -1245,10 +1276,15 @@ impl NotasApp {
         }
         let editor = note.editor.clone();
         let preview = note.preview.clone();
-        let source = editor.read(cx).value();
+        let source = editor.read(cx).text().to_string();
         preview.update(cx, |state, cx| {
             state.set_text(&source, cx);
         });
+        if let Some(note) = self.current.as_mut()
+            && note.preview_revision == revision
+        {
+            note.preview_applied_revision = Some(revision);
+        }
     }
 
     fn maybe_autosave(&mut self, revision: u64, cx: &mut Context<Self>) {
@@ -1276,7 +1312,7 @@ impl NotasApp {
             (
                 vault.root.clone(),
                 note.rel_path.clone(),
-                note.editor.read(cx).value().to_string(),
+                note.editor.read(cx).text().to_string(),
             )
         };
         vault::atomic_write_note(&root, &rel, &content).map_err(|error| error.to_string())?;
@@ -1663,6 +1699,7 @@ impl NotasApp {
                         });
                         note.preview
                             .update(cx, |state, cx| state.set_text(&disk_content, cx));
+                        note.preview_applied_revision = Some(note.preview_revision);
                         note.last_saved_hash = disk_hash;
                         note.deleted_on_disk = false;
                         note.dirty = false;
@@ -1776,6 +1813,7 @@ impl NotasApp {
             });
             note.preview
                 .update(cx, |state, cx| state.set_text(disk_content, cx));
+            note.preview_applied_revision = Some(note.preview_revision);
             note.last_saved_hash = content_hash(disk_content);
             note.dirty = false;
             note.deleted_on_disk = false;
@@ -1814,7 +1852,7 @@ impl NotasApp {
             return;
         };
         let local_content = match self.current.as_ref() {
-            Some(note) if note.rel_path == rel => note.editor.read(cx).value().to_string(),
+            Some(note) if note.rel_path == rel => note.editor.read(cx).text().to_string(),
             _ => return,
         };
         let taken: BTreeSet<String> = self
@@ -1838,6 +1876,7 @@ impl NotasApp {
                 });
                 note.preview
                     .update(cx, |state, cx| state.set_text(disk_content, cx));
+                note.preview_applied_revision = Some(note.preview_revision);
                 note.last_saved_hash = content_hash(disk_content);
                 note.dirty = false;
                 note.deleted_on_disk = false;
@@ -1881,7 +1920,7 @@ impl NotasApp {
         let marker = if event.checked() { "[x]" } else { "[ ]" };
         let range = event.marker_range();
         editor.update(cx, |state, cx| {
-            let len = state.value().len();
+            let len = state.text().len();
             if range.start > range.end || range.end > len {
                 return;
             }
@@ -1905,11 +1944,7 @@ impl NotasApp {
         let editor = note.editor.clone();
         let mut caret = offset;
         editor.update(cx, |state, cx| {
-            let source = state.value();
-            let mut safe = offset.min(source.len());
-            while safe > 0 && !source.is_char_boundary(safe) {
-                safe -= 1;
-            }
+            let safe = clamp_editor_offset(state, offset);
             caret = safe;
             state.set_selected_range(safe..safe, cx);
             scroll_editor_to_source_offset(state, safe, cx);
@@ -3694,6 +3729,16 @@ impl NotasApp {
                 .map(crate::model::format_sync_time),
         }
     }
+}
+
+fn clamp_editor_offset(state: &EditorState, offset: usize) -> usize {
+    let text = state.text();
+    let len = text.len();
+    let mut safe = offset.min(len);
+    while safe > 0 && safe < len && text.char_at(safe).is_none() {
+        safe -= 1;
+    }
+    safe
 }
 
 /// One-based line and column for a byte offset in the editor text, without copying the note.
