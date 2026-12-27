@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use notas_core::fsutil::write_atomic_file;
+use notas_core::fsutil::write_atomic_file_unsynced;
 use notas_core::sync::SyncReport;
 use serde::{Deserialize, Serialize};
 
@@ -67,11 +67,15 @@ pub fn load_ui_state(path: &Path) -> UiState {
     }
 }
 
-/// Persist per-vault UI state atomically. Errors are reported to stderr but do not interrupt UI.
+/// Persist per-vault UI state atomically without forcing stable storage.
+///
+/// Zoom shortcuts and other UI changes can rewrite this file rapidly; a power loss may
+/// discard the latest preference, while synchronous barriers here would stall UI frames.
+/// Errors are reported to stderr but do not interrupt UI.
 pub fn save_ui_state(path: &Path, state: &UiState) {
     match serde_json::to_vec(state) {
         Ok(bytes) => {
-            if let Err(error) = write_atomic_file(path, &bytes, Some(0o600)) {
+            if let Err(error) = write_atomic_file_unsynced(path, &bytes, Some(0o600)) {
                 eprintln!("failed to save UI state {}: {error}", path.display());
             }
         }

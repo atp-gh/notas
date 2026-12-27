@@ -53,6 +53,8 @@ use crate::sync_worker::{
 
 const INDEX_BATCH_LIMIT: usize = 50;
 const PREVIEW_DEBOUNCE_MS: u64 = 60;
+/// Minimum interval between full preview zoom reflows while shortcuts repeat.
+const ZOOM_COALESCE_MS: u64 = 60;
 const AUTOSAVE_DEBOUNCE_MS: u64 = 500;
 const WATCH_DEBOUNCE_MS: u64 = 300;
 const SEARCH_DEBOUNCE_MS: u64 = 120;
@@ -129,6 +131,9 @@ pub(crate) struct NotasApp {
 
     pub(crate) mode: ViewMode,
     pub(crate) zoom_percent: u16,
+    pub(crate) preview_zoom_percent: u16,
+    zoom_timer_running: bool,
+    zoom_timer_generation: u64,
     pub(crate) sidebar_visible: bool,
     pub(crate) sidebar_width: f32,
     pub(crate) sidebar_state: Entity<ResizableState>,
@@ -433,6 +438,9 @@ impl NotasApp {
             workers_enabled,
             mode: ViewMode::Source,
             zoom_percent: DEFAULT_ZOOM_PERCENT,
+            preview_zoom_percent: DEFAULT_ZOOM_PERCENT,
+            zoom_timer_running: false,
+            zoom_timer_generation: 0,
             sidebar_visible: true,
             sidebar_width: 264.0,
             sidebar_state,
@@ -511,6 +519,17 @@ impl NotasApp {
         f32::from(self.zoom_percent) / 100.0
     }
 
+    pub(crate) fn preview_zoom_scale(&self) -> f32 {
+        f32::from(self.preview_zoom_percent) / 100.0
+    }
+
+    /// Apply the current zoom immediately to the preview and discard any pending coalesced step.
+    pub(crate) fn sync_preview_zoom(&mut self) {
+        self.preview_zoom_percent = self.zoom_percent;
+        self.zoom_timer_generation = self.zoom_timer_generation.wrapping_add(1);
+        self.zoom_timer_running = false;
+    }
+
     pub(crate) fn set_zoom_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
         let percent = clamp_zoom_percent(percent);
         if self.zoom_percent == percent {
@@ -518,6 +537,46 @@ impl NotasApp {
         }
         self.zoom_percent = percent;
         self.persist_ui_state();
+
+        let preview_visible = self.current.is_some() && self.mode != ViewMode::Source;
+        let preview_changed = if !preview_visible || !self.zoom_timer_running {
+            self.preview_zoom_percent = percent;
+            if preview_visible {
+                self.zoom_timer_running = true;
+                self.schedule_zoom_coalesce_tick(cx);
+            }
+            true
+        } else {
+            false
+        };
+        // Deferred preview-only steps have nothing new to draw yet.
+        if preview_changed || self.mode != ViewMode::Preview {
+            cx.notify();
+        }
+    }
+
+    fn schedule_zoom_coalesce_tick(&mut self, cx: &mut Context<Self>) {
+        self.zoom_timer_generation = self.zoom_timer_generation.wrapping_add(1);
+        let generation = self.zoom_timer_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ZOOM_COALESCE_MS))
+                .await;
+            let _ = this.update(cx, |app, cx| app.on_zoom_coalesce_tick(generation, cx));
+        })
+        .detach();
+    }
+
+    fn on_zoom_coalesce_tick(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.zoom_timer_generation != generation {
+            return;
+        }
+        if self.preview_zoom_percent == self.zoom_percent {
+            self.zoom_timer_running = false;
+            return;
+        }
+        self.preview_zoom_percent = self.zoom_percent;
+        self.schedule_zoom_coalesce_tick(cx);
         cx.notify();
     }
 
@@ -737,6 +796,7 @@ impl NotasApp {
         self.plaintext_backup_acknowledged = ui_state.plaintext_backup_acknowledged;
         self.mode = ui_state.mode;
         self.zoom_percent = clamp_zoom_percent(ui_state.zoom_percent);
+        self.sync_preview_zoom();
         self.sidebar_visible = ui_state.sidebar_visible;
         self.sidebar_width = ui_state
             .sidebar_width
@@ -836,6 +896,7 @@ impl NotasApp {
             let _ = self.save_current(cx);
         }
         self.current = None;
+        self.sync_preview_zoom();
         self.rename = None;
         self.watcher = None;
         self.vault = None;
@@ -1041,6 +1102,7 @@ impl NotasApp {
         self.save_state = SaveState::Saved;
         self.selected_folder = rel.rsplit_once('/').map(|(dir, _)| dir.to_string());
         self.scroll_sync = ScrollSyncState::default();
+        self.sync_preview_zoom();
         if let Some(item) = find_tree_item(&self.tree_items, rel) {
             self.tree_state
                 .update(cx, |state, cx| state.set_selected_item(Some(&item), cx));

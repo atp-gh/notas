@@ -282,6 +282,7 @@ impl NotasApp {
             return;
         }
         self.mode = mode;
+        self.sync_preview_zoom();
         self.scroll_sync = ScrollSyncState {
             suppress_until: Some(
                 std::time::Instant::now() + std::time::Duration::from_millis(SCROLL_SUPPRESS_MS),
@@ -853,8 +854,8 @@ impl NotasApp {
             state.begin_frame(rendered, appearance, cx);
         });
         let mermaid = note.mermaid.clone();
-        let zoom = self.zoom_scale();
-        let zoomed = self.zoom_percent != DEFAULT_ZOOM_PERCENT;
+        let zoom = self.preview_zoom_scale();
+        let zoomed = self.preview_zoom_percent != DEFAULT_ZOOM_PERCENT;
 
         let mut view = TextView::new(&note.preview)
             .markdown_extensions(extensions)

@@ -9,6 +9,27 @@ use uuid::Uuid;
 /// Write `bytes` to `path` atomically: a temp file in the same directory is written, synced,
 /// optionally assigned `mode` (Unix), and renamed over the target.
 pub fn write_atomic_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    write_atomic_file_inner(path, bytes, mode, true)
+}
+
+/// Write `bytes` to `path` atomically without forcing the file or directory to stable storage.
+///
+/// Use for best-effort preferences whose latest value may be discarded on power loss.
+/// Notes, configuration, and sync state keep synced writes through [`write_atomic_file`].
+pub fn write_atomic_file_unsynced(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    write_atomic_file_inner(path, bytes, mode, false)
+}
+
+fn write_atomic_file_inner(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    sync: bool,
+) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -33,14 +54,16 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::i
         let _ = mode;
         let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         #[cfg(unix)]
         if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
         }
         replace_file(&temp, path)?;
-        if let Ok(dir) = fs::File::open(parent) {
+        if sync && let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
         Ok(())
@@ -111,6 +134,16 @@ mod tests {
         write_atomic_file(&path, b"second", None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second");
         assert_eq!(fs::read_dir(dir.path().join("nested")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unsynced_atomic_write_replaces_content_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/ui_state.json");
+        write_atomic_file_unsynced(&path, b"first", Some(0o600)).unwrap();
+        write_atomic_file_unsynced(&path, b"second", Some(0o600)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     }
 
     /// A reader that does not share deletion blocks replacement the way antivirus scanners and

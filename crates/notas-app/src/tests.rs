@@ -467,6 +467,10 @@ async fn zoom_shortcuts_scale_editor_and_preview_and_persist(cx: &mut TestAppCon
     app_read(cx, &app, |state| {
         assert_eq!(state.zoom_percent, DEFAULT_ZOOM_PERCENT)
     });
+    for _ in 0..2 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+    }
     let reset = measure(cx);
     assert!((reset.0 - baseline.0).abs() <= 0.01);
     assert!((reset.1 - baseline.1).abs() <= 0.01);
@@ -487,6 +491,54 @@ async fn zoom_shortcuts_scale_editor_and_preview_and_persist(cx: &mut TestAppCon
     app_read(cx, &app, |state| {
         assert_eq!(state.zoom_percent, MAX_ZOOM_PERCENT)
     });
+}
+
+#[gpui_kit::test]
+async fn rapid_zoom_updates_editor_now_and_coalesces_preview_layout(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let source = "# Heading\n\nBody text for zoom.\n";
+    let (handle, app) = launch_note(cx, &temp, &[("Zoom.md", source)], ViewMode::Split).await;
+    let body_offset = source.find("Body text").unwrap();
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| window.press(key, cx))
+            .unwrap();
+    };
+    let measure = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let note = app.current.as_ref().unwrap();
+            let editor = f32::from(note.editor.read(cx).line_height().expect("editor laid out"));
+            let body = note
+                .preview
+                .read(cx)
+                .bounds_for_source_offset(body_offset, CaretAffinity::Downstream)
+                .expect("body text painted");
+            (editor, f32::from(body.size.height))
+        })
+    };
+
+    let baseline = measure(cx);
+    press(cx, "ctrl-=");
+    let first = measure(cx);
+    assert!((first.0 - baseline.0 * 1.1).abs() <= 1.0);
+    assert!((first.1 - baseline.1 * 1.1).abs() <= 1.0);
+
+    // The next repeat updates the editor immediately but keeps the preview's
+    // expensive full reflow from running until the burst pauses.
+    press(cx, "ctrl-=");
+    let second = measure(cx);
+    assert!((second.0 - baseline.0 * 1.2).abs() <= 1.0);
+    assert!((second.1 - baseline.1 * 1.1).abs() <= 1.0);
+
+    for _ in 0..2 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+    }
+    let settled = measure(cx);
+    assert!((settled.0 - baseline.0 * 1.2).abs() <= 1.0);
+    assert!((settled.1 - baseline.1 * 1.2).abs() <= 1.0);
 }
 
 #[gpui_kit::test]
