@@ -1,3 +1,5 @@
+# Notas
+
 <p align="center">
   <img src="../assets/readme/hero.svg" width="100%" alt="Notas — 本地优先的 Linux Markdown 笔记应用，使用纯文本文件，并可选支持端到端加密的 S3 兼容同步">
 </p>

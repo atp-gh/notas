@@ -1,3 +1,5 @@
+# Notas
+
 <p align="center">
   <img src="./assets/readme/hero.svg" width="100%" alt="Notas — local-first Markdown notes for Linux with plain files and optional end-to-end encrypted S3-compatible sync">
 </p>
