@@ -41,7 +41,8 @@ use crate::index_worker::{self, IndexCommand, IndexEvent};
 use crate::markdown::{MarkdownEdit, MarkdownFormat, markdown_edit};
 use crate::mermaid::MermaidState;
 use crate::model::{
-    SaveState, SyncReportSection, SyncStatus, UiState, ViewMode, load_ui_state, save_ui_state,
+    DEFAULT_ZOOM_PERCENT, SaveState, SyncReportSection, SyncStatus, UiState, ViewMode,
+    clamp_zoom_percent, load_ui_state, save_ui_state,
 };
 use crate::search::{self, SearchRow, SearchScope, TitleHit};
 use crate::settings::{SettingsForm, SettingsPage, SettingsValues};
@@ -127,6 +128,7 @@ pub(crate) struct NotasApp {
     pub(crate) workers_enabled: bool,
 
     pub(crate) mode: ViewMode,
+    pub(crate) zoom_percent: u16,
     pub(crate) sidebar_visible: bool,
     pub(crate) sidebar_width: f32,
     pub(crate) sidebar_state: Entity<ResizableState>,
@@ -430,6 +432,7 @@ impl NotasApp {
             sync_commands: sync_cmd_tx,
             workers_enabled,
             mode: ViewMode::Source,
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
             sidebar_visible: true,
             sidebar_width: 264.0,
             sidebar_state,
@@ -504,6 +507,20 @@ impl NotasApp {
         panel.update(cx, |panel, cx| panel.refresh_placeholders(window, cx));
     }
 
+    pub(crate) fn zoom_scale(&self) -> f32 {
+        f32::from(self.zoom_percent) / 100.0
+    }
+
+    pub(crate) fn set_zoom_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        let percent = clamp_zoom_percent(percent);
+        if self.zoom_percent == percent {
+            return;
+        }
+        self.zoom_percent = percent;
+        self.persist_ui_state();
+        cx.notify();
+    }
+
     pub(crate) fn persist_ui_state(&self) {
         let Some(vault) = self.vault.as_ref() else {
             return;
@@ -511,6 +528,7 @@ impl NotasApp {
         let state = UiState {
             last_note: self.current.as_ref().map(|note| note.rel_path.clone()),
             mode: self.mode,
+            zoom_percent: self.zoom_percent,
             sidebar_visible: self.sidebar_visible,
             sidebar_width: self.sidebar_width,
             collapsed_dirs: self.collapsed_dirs.iter().cloned().collect(),
@@ -718,6 +736,7 @@ impl NotasApp {
         let ui_state = load_ui_state(&ui_state_path);
         self.plaintext_backup_acknowledged = ui_state.plaintext_backup_acknowledged;
         self.mode = ui_state.mode;
+        self.zoom_percent = clamp_zoom_percent(ui_state.zoom_percent);
         self.sidebar_visible = ui_state.sidebar_visible;
         self.sidebar_width = ui_state
             .sidebar_width

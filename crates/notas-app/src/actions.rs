@@ -17,6 +17,9 @@ actions!(
         OpenSettings,
         RenameNote,
         SyncNow,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
     ]
 );
 
@@ -38,5 +41,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("f2", RenameNote, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl-add", ZoomIn, None),
+        KeyBinding::new("ctrl-subtract", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
     ]);
 }

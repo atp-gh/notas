@@ -13,7 +13,7 @@ Notas is a local-first Markdown notes desktop app for Linux and Windows. A vault
 ## Features
 
 - **Plain files first.** Create notes and folders in the vault tree. Notas autosaves edits, resolves notes changed on disk with keep / reload / save-both choices, and sends local deletions to the system trash.
-- **Write and preview side by side.** Switch between Source, Split, and Preview (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`) with synchronized scrolling, a Markdown formatting toolbar, syntax-highlighted fenced code blocks, clickable task checkboxes, and Mermaid diagrams with a zoomable viewer.
+- **Write and preview side by side.** Switch between Source, Split, and Preview (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`) with synchronized scrolling, a Markdown formatting toolbar, syntax-highlighted fenced code blocks, clickable task checkboxes, and Mermaid diagrams with a zoomable viewer. Zoom note text in any mode with `Ctrl++` / `Ctrl+-`.
 - **Search titles and contents.** `Ctrl+P` opens unified search with fuzzy title/folder matching and full-text results; `Ctrl+Shift+F` searches contents directly. The SQLite FTS5 trigram index supports CJK and substring queries, and results open at the matching line.
 - **Keep images in the vault.** Paste a clipboard image or pick a local file, and Notas stores it under `_assets/` and inserts a relative Markdown link. Remote image URLs are inserted as-is.
 - **Sync that preserves conflicts.** S3-compatible sync commits through a conditionally written manifest, stores immutable objects, keeps both versions as conflict copies instead of overwriting, and asks for explicit confirmation before destructive deletion plans.
@@ -47,6 +47,7 @@ On first launch, choose a folder to use as your vault, then:
 | Rename note                                  | `F2`                           |
 | Toggle sidebar                               | `Ctrl+B`                       |
 | Save now / Settings                          | `Ctrl+S` / `Ctrl+,`            |
+| Zoom note in / out / reset                   | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
 
 ## Sync with S3-compatible storage
 

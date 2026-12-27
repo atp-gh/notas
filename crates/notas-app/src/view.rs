@@ -17,7 +17,7 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView};
+use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewStyle};
 use gpui_kit::component::tree::tree;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
@@ -27,7 +27,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, HighlightStyle, ImageSource, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, SharedUri,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Window, div, px, rems,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledText, Window, div, px,
+    rems,
 };
 
 use crate::actions;
@@ -36,7 +37,9 @@ use crate::i18n::{search_error, search_line, t};
 use crate::markdown::MarkdownFormat;
 use crate::mermaid::MermaidPlugin;
 use crate::mermaid_engine::Appearance;
-use crate::model::{SaveState, SyncReportSection, SyncStatus, ViewMode};
+use crate::model::{
+    DEFAULT_ZOOM_PERCENT, SaveState, SyncReportSection, SyncStatus, ViewMode, ZOOM_STEP_PERCENT,
+};
 use crate::search::{MarkedText, SearchRow, SearchScope};
 use crate::settings::SettingsPage;
 use notas_core::sync::{DeletionDirection, DeletionResolution, SyncReport};
@@ -449,6 +452,23 @@ impl NotasApp {
         self.sync_now(window, cx);
     }
 
+    fn on_zoom_in(&mut self, _: &actions::ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_zoom_percent(self.zoom_percent.saturating_add(ZOOM_STEP_PERCENT), cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &actions::ZoomOut, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_zoom_percent(self.zoom_percent.saturating_sub(ZOOM_STEP_PERCENT), cx);
+    }
+
+    fn on_zoom_reset(
+        &mut self,
+        _: &actions::ZoomReset,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_zoom_percent(DEFAULT_ZOOM_PERCENT, cx);
+    }
+
     fn render_onboarding(&self, cx: &mut Context<Self>) -> AnyElement {
         let browse_app = cx.entity().downgrade();
         let open_app = cx.entity().downgrade();
@@ -833,8 +853,10 @@ impl NotasApp {
             state.begin_frame(rendered, appearance, cx);
         });
         let mermaid = note.mermaid.clone();
+        let zoom = self.zoom_scale();
+        let zoomed = self.zoom_percent != DEFAULT_ZOOM_PERCENT;
 
-        let view = TextView::new(&note.preview)
+        let mut view = TextView::new(&note.preview)
             .markdown_extensions(extensions)
             .plugin(FrontmatterPlugin::new())
             .plugin(MermaidPlugin::new(note.mermaid.clone()))
@@ -852,9 +874,21 @@ impl NotasApp {
             })
             .scrollable(true)
             .size_full();
+        if zoomed {
+            // Preview body text follows the wrapper's text size; fenced code blocks and block
+            // spacing are pinned by the theme, so refine them to the same zoom factor.
+            view = view.style(
+                TextViewStyle::default()
+                    .paragraph_gap(rems(0.75 * zoom))
+                    .code_block(
+                        StyleRefinement::default().text_size(cx.theme().mono_font_size * zoom),
+                    ),
+            );
+        }
 
         div()
             .size_full()
+            .when(zoomed, |this| this.text_size(rems(zoom)))
             .child(view)
             .on_mouse_up(MouseButton::Left, move |event, window, cx| {
                 let Some(offset) = preview_state
@@ -1090,7 +1124,11 @@ impl NotasApp {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .child(Editor::new(&note.editor).size_full())
+            .child(
+                Editor::new(&note.editor)
+                    .size_full()
+                    .text_size(cx.theme().mono_font_size * self.zoom_scale()),
+            )
             .into_any_element()
     }
 
@@ -1811,7 +1849,10 @@ impl Render for NotasApp {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_rename_note))
-            .on_action(cx.listener(Self::on_sync_now));
+            .on_action(cx.listener(Self::on_sync_now))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset));
 
         if self.vault.is_some() {
             let workspace = self.render_workspace(window, cx);

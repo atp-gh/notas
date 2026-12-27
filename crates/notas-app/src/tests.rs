@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::text::CaretAffinity;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, ElementId, Entity,
@@ -26,7 +27,10 @@ use crate::app::{NotasApp, apply_theme};
 use crate::index_worker::IndexEvent;
 use crate::mermaid::MermaidState;
 use crate::mermaid_engine::DiagramErrorKind;
-use crate::model::{SaveState, SyncStatus, ViewMode, load_ui_state};
+use crate::model::{
+    DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, SaveState, SyncStatus, ViewMode,
+    load_ui_state,
+};
 use crate::search::SearchScope;
 use crate::settings::SettingsPage;
 use crate::sync_worker::{
@@ -394,6 +398,120 @@ async fn editing_autosaves_and_mode_shortcuts_work(cx: &mut TestAppContext) {
             .unwrap()
             .starts_with("INSIGHT !")
     );
+}
+
+#[gpui_kit::test]
+async fn zoom_shortcuts_scale_editor_and_preview_and_persist(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let source = "# Heading\n\nBody text for zoom.\n\n```rust\nfn main() {}\n```\n";
+    let (handle, app) = launch_note(cx, &temp, &[("Zoom.md", source)], ViewMode::Split).await;
+    let body_offset = source.find("Body text").unwrap();
+    let code_offset = source.find("fn main").unwrap();
+    let press = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(handle, |_, window, cx| window.press(key, cx))
+            .unwrap();
+    };
+    let measure = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let note = app.current.as_ref().unwrap();
+            let editor = f32::from(note.editor.read(cx).line_height().expect("editor laid out"));
+            let body = note
+                .preview
+                .read(cx)
+                .bounds_for_source_offset(body_offset, CaretAffinity::Downstream)
+                .expect("body text painted");
+            let code = note
+                .preview
+                .read(cx)
+                .bounds_for_source_offset(code_offset, CaretAffinity::Downstream)
+                .expect("code block painted");
+            (
+                editor,
+                f32::from(body.size.height),
+                f32::from(code.size.height),
+            )
+        })
+    };
+    let assert_scaled = |what: &str, actual: f32, baseline: f32, scale: f32| {
+        let expected = baseline * scale;
+        assert!(
+            (actual - expected).abs() <= 1.0,
+            "{what}: expected {expected} at {scale}x, got {actual} (baseline {baseline})"
+        );
+    };
+
+    app_read(cx, &app, |state| {
+        assert_eq!(state.zoom_percent, DEFAULT_ZOOM_PERCENT)
+    });
+    let baseline = measure(cx);
+    assert!(baseline.0 > 0.0 && baseline.1 > 0.0 && baseline.2 > 0.0);
+
+    press(cx, "ctrl-=");
+    app_read(cx, &app, |state| assert_eq!(state.zoom_percent, 110));
+    let zoomed = measure(cx);
+    assert_scaled("editor", zoomed.0, baseline.0, 1.1);
+    assert_scaled("preview body", zoomed.1, baseline.1, 1.1);
+    assert_scaled("preview code", zoomed.2, baseline.2, 1.1);
+
+    press(cx, "ctrl-+");
+    app_read(cx, &app, |state| assert_eq!(state.zoom_percent, 120));
+    press(cx, "ctrl--");
+    app_read(cx, &app, |state| assert_eq!(state.zoom_percent, 110));
+    let ui_state_path = paths_for(&temp).vault_ui_state_path(&temp.path().join("vault"));
+    assert_eq!(load_ui_state(&ui_state_path).zoom_percent, 110);
+
+    press(cx, "ctrl-0");
+    app_read(cx, &app, |state| {
+        assert_eq!(state.zoom_percent, DEFAULT_ZOOM_PERCENT)
+    });
+    let reset = measure(cx);
+    assert!((reset.0 - baseline.0).abs() <= 0.01);
+    assert!((reset.1 - baseline.1).abs() <= 0.01);
+    assert!((reset.2 - baseline.2).abs() <= 0.01);
+
+    for _ in 0..6 {
+        press(cx, "ctrl--");
+    }
+    app_read(cx, &app, |state| {
+        assert_eq!(state.zoom_percent, MIN_ZOOM_PERCENT)
+    });
+    cx.update(|cx| app.update(cx, |app, cx| app.set_zoom_percent(240, cx)));
+    press(cx, "ctrl-=");
+    app_read(cx, &app, |state| {
+        assert_eq!(state.zoom_percent, MAX_ZOOM_PERCENT)
+    });
+    press(cx, "ctrl-=");
+    app_read(cx, &app, |state| {
+        assert_eq!(state.zoom_percent, MAX_ZOOM_PERCENT)
+    });
+}
+
+#[gpui_kit::test]
+async fn persisted_zoom_percent_is_clamped_when_opening_a_vault(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = paths_for(&temp);
+    let vault = temp.path().join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    write_note(&vault, "Welcome.md", "Hello");
+    config::save_config(
+        &paths,
+        &Config {
+            vault: Some(vault.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ui_state_path = paths.vault_ui_state_path(&vault);
+    fs::create_dir_all(ui_state_path.parent().unwrap()).unwrap();
+    fs::write(&ui_state_path, br#"{"zoom_percent":1}"#).unwrap();
+
+    let (_handle, app) = launch(cx, paths).await;
+    app_read(cx, &app, |state| {
+        assert_eq!(state.zoom_percent, MIN_ZOOM_PERCENT)
+    });
 }
 
 #[gpui_kit::test]

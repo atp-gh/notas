@@ -17,12 +17,28 @@ pub enum ViewMode {
     Preview,
 }
 
+/// Minimum note pane zoom percentage.
+pub const MIN_ZOOM_PERCENT: u16 = 50;
+/// Default note pane zoom percentage.
+pub const DEFAULT_ZOOM_PERCENT: u16 = 100;
+/// Maximum note pane zoom percentage.
+pub const MAX_ZOOM_PERCENT: u16 = 250;
+/// Percentage changed by one zoom shortcut press.
+pub const ZOOM_STEP_PERCENT: u16 = 10;
+
+/// Clamp a note pane zoom percentage to the supported range.
+pub fn clamp_zoom_percent(percent: u16) -> u16 {
+    percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT)
+}
+
 /// Per-vault persisted UI preferences.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
     pub last_note: Option<String>,
     pub mode: ViewMode,
+    /// Note editor and preview zoom as a percentage.
+    pub zoom_percent: u16,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     pub collapsed_dirs: Vec<String>,
@@ -34,6 +50,7 @@ impl Default for UiState {
         Self {
             last_note: None,
             mode: ViewMode::Source,
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
             sidebar_visible: true,
             sidebar_width: 264.0,
             collapsed_dirs: Vec::new(),
@@ -175,9 +192,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ui_state.json");
         assert!(load_ui_state(&path).sidebar_visible);
+        assert_eq!(load_ui_state(&path).zoom_percent, DEFAULT_ZOOM_PERCENT);
         let state = UiState {
             last_note: Some("notes/a.md".into()),
             mode: ViewMode::Split,
+            zoom_percent: 150,
             sidebar_visible: false,
             sidebar_width: 300.0,
             collapsed_dirs: vec!["archive".into()],
@@ -187,11 +206,22 @@ mod tests {
         let loaded = load_ui_state(&path);
         assert_eq!(loaded.last_note.as_deref(), Some("notes/a.md"));
         assert_eq!(loaded.mode, ViewMode::Split);
+        assert_eq!(loaded.zoom_percent, 150);
         assert!(!loaded.sidebar_visible);
         assert_eq!(loaded.sidebar_width, 300.0);
         assert_eq!(loaded.collapsed_dirs, vec!["archive".to_string()]);
         assert!(loaded.plaintext_backup_acknowledged);
+        std::fs::write(&path, br#"{"mode":"split"}"#).unwrap();
+        let partial = load_ui_state(&path);
+        assert_eq!(partial.mode, ViewMode::Split);
+        assert_eq!(partial.zoom_percent, DEFAULT_ZOOM_PERCENT);
         std::fs::write(&path, b"not json").unwrap();
         assert_eq!(load_ui_state(&path).mode, ViewMode::Source);
+        assert_eq!(clamp_zoom_percent(0), MIN_ZOOM_PERCENT);
+        assert_eq!(
+            clamp_zoom_percent(DEFAULT_ZOOM_PERCENT),
+            DEFAULT_ZOOM_PERCENT
+        );
+        assert_eq!(clamp_zoom_percent(u16::MAX), MAX_ZOOM_PERCENT);
     }
 }
