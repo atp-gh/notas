@@ -49,8 +49,9 @@ Cargo workspace; run the commands below from the repository root.
 
 The workspace requires Rust 1.100 or newer (`rust-version` in `Cargo.toml`). On Windows use the
 `x86_64-pc-windows-msvc` toolchain with the Visual Studio C++ Build Tools and a Windows SDK
-installed; `rusqlite`, `aws-lc-sys`, and GPUI need them. There is no checked-in CI workflow or
-packaging step.
+installed; `rusqlite`, `aws-lc-sys`, and GPUI need them. On pushes to `main` and pull requests
+targeting `main`, `.github/workflows/quality.yml` runs formatting, clippy, and the workspace test
+suite headlessly in that order; there is no packaging step.
 
 - Check all targets: `cargo check --workspace --all-targets`
 - Format (modifies source files): `cargo fmt --all`
