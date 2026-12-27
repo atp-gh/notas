@@ -35,14 +35,14 @@ On first launch, choose a folder to use as your vault, then:
 2. Write in Source mode or switch to Split/Preview; use the toolbar to format Markdown, or the image button to paste or insert an image.
 3. Press `Ctrl+P` to find a note by title or content.
 
-| Action | Shortcut |
-| --- | --- |
-| Source / Split / Preview | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
-| Search titles and contents / search contents | `Ctrl+P` / `Ctrl+Shift+F` |
-| New note / new folder | `Ctrl+N` / `Ctrl+Shift+N` |
-| Rename note | `F2` |
-| Toggle sidebar | `Ctrl+B` |
-| Save now / Settings | `Ctrl+S` / `Ctrl+,` |
+| Action                                       | Shortcut                       |
+| -------------------------------------------- | ------------------------------ |
+| Source / Split / Preview                     | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
+| Search titles and contents / search contents | `Ctrl+P` / `Ctrl+Shift+F`      |
+| New note / new folder                        | `Ctrl+N` / `Ctrl+Shift+N`      |
+| Rename note                                  | `F2`                           |
+| Toggle sidebar                               | `Ctrl+B`                       |
+| Save now / Settings                          | `Ctrl+S` / `Ctrl+,`            |
 
 ## Sync with S3-compatible storage
 
@@ -73,13 +73,13 @@ E2EE protects remote data only. Local vault files, `_assets/`, the SQLite search
 
 ## Where data lives
 
-| Data | Linux | Windows |
-| --- | --- | --- |
-| Notes, folders, attachments | Your chosen vault folder (`_assets/` for managed images) | Your chosen vault folder (`_assets/` for managed images) |
-| Configuration (including S3 credentials) | `$XDG_CONFIG_HOME/notas/config.toml` (`0600`) | `%APPDATA%\notas\config.toml` |
-| Device ID | `$XDG_DATA_HOME/notas/device_id` | `%LOCALAPPDATA%\notas\device_id` |
-| Search index, sync baseline, UI state, password keystore | `$XDG_DATA_HOME/notas/vaults/<vault-key>/` | `%LOCALAPPDATA%\notas\vaults\<vault-key>\` |
-| Vault keys for encrypted sync | Secret Service, or the password keystore above | Windows Credential Manager, or the password keystore above |
+| Data                                                     | Linux                                                    | Windows                                                    |
+| -------------------------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------- |
+| Notes, folders, attachments                              | Your chosen vault folder (`_assets/` for managed images) | Your chosen vault folder (`_assets/` for managed images)   |
+| Configuration (including S3 credentials)                 | `$XDG_CONFIG_HOME/notas/config.toml` (`0600`)            | `%APPDATA%\notas\config.toml`                              |
+| Device ID                                                | `$XDG_DATA_HOME/notas/device_id`                         | `%LOCALAPPDATA%\notas\device_id`                           |
+| Search index, sync baseline, UI state, password keystore | `$XDG_DATA_HOME/notas/vaults/<vault-key>/`               | `%LOCALAPPDATA%\notas\vaults\<vault-key>\`                 |
+| Vault keys for encrypted sync                            | Secret Service, or the password keystore above           | Windows Credential Manager, or the password keystore above |
 
 `NOTAS_VAULT`, `NOTAS_S3_*`, and `NOTAS_SYNC_ENABLED` override configuration at startup.
 

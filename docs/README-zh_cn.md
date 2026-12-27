@@ -35,14 +35,14 @@ cargo build --release -p notas-app
 2. 在源码模式下编写，或切换到分栏/预览；使用工具栏格式化 Markdown，或使用图片按钮粘贴/插入图片。
 3. 按 `Ctrl+P` 按标题或内容查找笔记。
 
-| 操作 | 快捷键 |
-| --- | --- |
-| 源码 / 分栏 / 预览 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
-| 搜索标题和内容 / 搜索内容 | `Ctrl+P` / `Ctrl+Shift+F` |
-| 新建笔记 / 新建文件夹 | `Ctrl+N` / `Ctrl+Shift+N` |
-| 重命名笔记 | `F2` |
-| 切换侧边栏 | `Ctrl+B` |
-| 立即保存 / 设置 | `Ctrl+S` / `Ctrl+,` |
+| 操作                      | 快捷键                         |
+| ------------------------- | ------------------------------ |
+| 源码 / 分栏 / 预览        | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
+| 搜索标题和内容 / 搜索内容 | `Ctrl+P` / `Ctrl+Shift+F`      |
+| 新建笔记 / 新建文件夹     | `Ctrl+N` / `Ctrl+Shift+N`      |
+| 重命名笔记                | `F2`                           |
+| 切换侧边栏                | `Ctrl+B`                       |
+| 立即保存 / 设置           | `Ctrl+S` / `Ctrl+,`            |
 
 ## 使用 S3 兼容存储同步
 
@@ -73,13 +73,13 @@ E2EE 仅保护远程数据。本地仓库文件、`_assets/`、SQLite 搜索索�
 
 ## 数据存放位置
 
-| 数据 | Linux | Windows |
-| --- | --- | --- |
-| 笔记、文件夹、附件 | 你选择的仓库文件夹（受管理的图片位于 `_assets/`） | 你选择的仓库文件夹（受管理的图片位于 `_assets/`） |
-| 配置（包括 S3 凭据） | `$XDG_CONFIG_HOME/notas/config.toml`（`0600`） | `%APPDATA%\notas\config.toml` |
-| 设备 ID | `$XDG_DATA_HOME/notas/device_id` | `%LOCALAPPDATA%\notas\device_id` |
-| 搜索索引、同步基线、界面状态、密码密钥库 | `$XDG_DATA_HOME/notas/vaults/<vault-key>/` | `%LOCALAPPDATA%\notas\vaults\<vault-key>\` |
-| 加密同步的仓库密钥 | Secret Service，或上文的密码密钥库 | Windows 凭据管理器，或上文的密码密钥库 |
+| 数据                                     | Linux                                             | Windows                                           |
+| ---------------------------------------- | ------------------------------------------------- | ------------------------------------------------- |
+| 笔记、文件夹、附件                       | 你选择的仓库文件夹（受管理的图片位于 `_assets/`） | 你选择的仓库文件夹（受管理的图片位于 `_assets/`） |
+| 配置（包括 S3 凭据）                     | `$XDG_CONFIG_HOME/notas/config.toml`（`0600`）    | `%APPDATA%\notas\config.toml`                     |
+| 设备 ID                                  | `$XDG_DATA_HOME/notas/device_id`                  | `%LOCALAPPDATA%\notas\device_id`                  |
+| 搜索索引、同步基线、界面状态、密码密钥库 | `$XDG_DATA_HOME/notas/vaults/<vault-key>/`        | `%LOCALAPPDATA%\notas\vaults\<vault-key>\`        |
+| 加密同步的仓库密钥                       | Secret Service，或上文的密码密钥库                | Windows 凭据管理器，或上文的密码密钥库            |
 
 `NOTAS_VAULT`、`NOTAS_S3_*` 和 `NOTAS_SYNC_ENABLED` 会在启动时覆盖配置。
 
