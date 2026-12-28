@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use merman::svg::SvgPipeline;
-use merman::{CancelReason, MermaidConfig, OperationControl, RenderError, Renderer};
+use merman::{CancelReason, MermaidConfig, OperationControl, RenderError, RenderRequest, Renderer};
 
 pub(crate) const MAX_SOURCE_BYTES: usize = 64 * 1024;
 pub(crate) const RENDER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -73,11 +73,17 @@ pub(crate) fn render_svg(
             .with_svg_pipeline(SvgPipeline::resvg_safe())
             .build()
             .map_err(|error| DiagramError::new(DiagramErrorKind::Internal, error.to_string()))?;
-        let request = renderer.default_svg_request().clone();
-        let output = renderer
-            .render_svg_with(source, request, control.with_deadline(RENDER_TIMEOUT))
-            .map_err(classify)?;
-        check_svg(output.svg())
+        // The SVG-only entry point skips output metadata and the multi-target result dispatch.
+        let request = RenderRequest::svg(
+            source,
+            control.with_deadline(RENDER_TIMEOUT),
+            renderer.default_svg_request().clone(),
+        );
+        let svg = renderer
+            .render_svg_data(request)
+            .map_err(classify)?
+            .ok_or_else(|| DiagramError::new(DiagramErrorKind::UnknownType, ""))?;
+        check_svg(&svg)
     })
 }
 
@@ -91,6 +97,12 @@ pub(crate) fn guard_panics<T>(
 fn classify(error: RenderError) -> DiagramError {
     let kind = match &error {
         RenderError::NoDiagram => DiagramErrorKind::UnknownType,
+        RenderError::Parse(diagnostic)
+            if diagnostic.terminal_diagnostic_details().code
+                == "merman.parse.no_diagram_detected" =>
+        {
+            DiagramErrorKind::UnknownType
+        }
         RenderError::Parse(_) => DiagramErrorKind::Syntax,
         RenderError::ResourceLimitExceeded(_) => DiagramErrorKind::TooLarge,
         RenderError::Cancelled(cancelled) => match cancelled.reason {
