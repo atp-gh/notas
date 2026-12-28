@@ -401,6 +401,41 @@ async fn editing_autosaves_and_mode_shortcuts_work(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn editor_auto_pairs_brackets_and_quotes(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (handle, app) = launch_note(cx, &temp, &[("Pairs.md", "")], ViewMode::Source).await;
+
+    for (opener, closer) in [("(", ")"), ("[", "]"), ("{", "}"), ("\"", "\""), ("'", "'")] {
+        set_source(cx, handle, &app, "");
+        cx.update_window(handle, |_, window, cx| {
+            let editor = app.read(cx).current.as_ref().unwrap().editor.clone();
+            editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| window.input(opener, cx))
+            .unwrap();
+        cx.read(|cx| {
+            let note = app.read(cx).current.as_ref().unwrap();
+            let editor = note.editor.read(cx);
+            assert_eq!(editor.value().to_string(), format!("{opener}{closer}"));
+            assert_eq!(editor.selected_range(), 1..1);
+        });
+
+        // Typing the closer moves past the inserted closer instead of duplicating it.
+        cx.update_window(handle, |_, window, cx| window.input(closer, cx))
+            .unwrap();
+        cx.read(|cx| {
+            let note = app.read(cx).current.as_ref().unwrap();
+            let editor = note.editor.read(cx);
+            assert_eq!(editor.value().to_string(), format!("{opener}{closer}"));
+            assert_eq!(editor.selected_range(), 2..2);
+        });
+    }
+}
+
+#[gpui_kit::test]
 async fn zoom_shortcuts_scale_editor_and_preview_and_persist(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let source = "# Heading\n\nBody text for zoom.\n\n```rust\nfn main() {}\n```\n";

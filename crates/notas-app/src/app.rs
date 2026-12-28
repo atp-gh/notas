@@ -1029,7 +1029,6 @@ impl NotasApp {
                     tab_size: 4,
                     hard_tabs: false,
                 })
-                .auto_close(false)
                 .smart_indent(false);
             let state = if highlight {
                 state.language("markdown")
