@@ -1,5 +1,6 @@
 //! Cryptographic primitives for encrypted manifests, objects, and vault-key envelopes.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -313,7 +314,7 @@ impl ManifestHeader {
     ///
     /// Returns an error for malformed JSON, unsupported format/schema/algorithm, or invalid field lengths.
     pub fn peek(bytes: &[u8]) -> Result<Self, SyncError> {
-        parse_manifest(bytes).map(|(header, _)| header)
+        parse_manifest_envelope(bytes).map(|envelope| envelope.header)
     }
 
     /// Returns the keyset context identified by this header.
@@ -329,15 +330,21 @@ impl ManifestHeader {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ManifestEnvelope {
-    format: String,
+struct ManifestEnvelope<'a> {
+    #[serde(borrow)]
+    format: Cow<'a, str>,
     schema: u32,
-    algorithm: String,
-    vault_id: String,
+    #[serde(borrow)]
+    algorithm: Cow<'a, str>,
+    #[serde(borrow)]
+    vault_id: Cow<'a, str>,
     key_generation: u64,
-    keyset_id: String,
-    nonce: String,
-    ciphertext: String,
+    #[serde(borrow)]
+    keyset_id: Cow<'a, str>,
+    #[serde(borrow)]
+    nonce: Cow<'a, str>,
+    #[serde(borrow)]
+    ciphertext: Cow<'a, str>,
 }
 
 /// Encrypts logical manifest bytes into the public JSON v2 envelope.
@@ -361,14 +368,14 @@ pub fn seal_manifest(
     let aad = manifest_aad(&header)?;
     let ciphertext = aead_encrypt(&key[..], &nonce, &aad, logical_manifest)?;
     let envelope = ManifestEnvelope {
-        format: MANIFEST_FORMAT.into(),
+        format: Cow::Borrowed(MANIFEST_FORMAT),
         schema: ENCRYPTED_MANIFEST_SCHEMA_VERSION,
-        algorithm: XCHACHA20_POLY1305_ALGORITHM.into(),
-        vault_id: header.vault_id,
+        algorithm: Cow::Borrowed(XCHACHA20_POLY1305_ALGORITHM),
+        vault_id: Cow::Owned(header.vault_id),
         key_generation: header.key_generation,
-        keyset_id: header.keyset_id,
-        nonce: encode_base64(nonce),
-        ciphertext: encode_base64(ciphertext),
+        keyset_id: Cow::Owned(header.keyset_id),
+        nonce: Cow::Owned(encode_base64(nonce)),
+        ciphertext: Cow::Owned(encode_base64(ciphertext)),
     };
     serde_json::to_vec(&envelope)
         .map_err(|_| SyncError::Crypto("failed to serialize encrypted manifest".into()))
@@ -385,15 +392,7 @@ pub fn open_manifest(
     vault_key: &VaultKey,
     expected_context: &CryptoContext,
 ) -> Result<Vec<u8>, SyncError> {
-    let (header, ciphertext) = parse_manifest(bytes)?;
-    let context = header.context();
-    let key = derive_context_key(vault_key.as_bytes(), MANIFEST_KDF_DOMAIN, &context)?;
-    let aad = manifest_aad(&header)?;
-    let mut plaintext = Zeroizing::new(aead_decrypt(&key[..], &header.nonce, &aad, &ciphertext)?);
-    if &context != expected_context {
-        return Err(SyncError::CryptoContextMismatch);
-    }
-    Ok(std::mem::take(&mut *plaintext))
+    parse_manifest_envelope(bytes)?.open(vault_key, expected_context)
 }
 
 /// A versioned static-static X25519 envelope containing a wrapped vault key.
@@ -721,6 +720,22 @@ struct ObjectHeader {
     nonce: [u8; NONCE_LEN],
 }
 
+/// Key that wraps per-object data encryption keys under one vault keyset context.
+///
+/// Deriving it performs HKDF-SHA256, so a sync pass derives it once and reuses it for every
+/// uploaded or downloaded object instead of re-deriving the same key per object.
+pub(crate) struct ObjectWrapKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl ObjectWrapKey {
+    pub(crate) fn derive(vault_key: &VaultKey, context: &CryptoContext) -> Result<Self, SyncError> {
+        Ok(Self(derive_context_key(
+            vault_key.as_bytes(),
+            OBJECT_WRAP_KDF_DOMAIN,
+            context,
+        )?))
+    }
+}
+
 /// Encrypts an object with a random DEK and returns a compact binary envelope.
 ///
 /// `plaintext_hash` is the caller-supplied BLAKE3 hex digest, avoiding a second hash pass during upload.
@@ -734,22 +749,40 @@ pub fn seal_object(
     vault_key: &VaultKey,
     context: &CryptoContext,
 ) -> Result<SealedObject, SyncError> {
+    seal_object_inner(plaintext, plaintext_hash, Some(vault_key), context, None)
+}
+
+pub(crate) fn seal_object_with_wrap_key(
+    plaintext: &[u8],
+    plaintext_hash: &str,
+    context: &CryptoContext,
+    wrap_key: &ObjectWrapKey,
+) -> Result<SealedObject, SyncError> {
+    seal_object_inner(plaintext, plaintext_hash, None, context, Some(wrap_key))
+}
+
+fn seal_object_inner(
+    plaintext: &[u8],
+    plaintext_hash: &str,
+    vault_key: Option<&VaultKey>,
+    context: &CryptoContext,
+    prederived_wrap_key: Option<&ObjectWrapKey>,
+) -> Result<SealedObject, SyncError> {
     let plaintext_hash = parse_blake3_hash(plaintext_hash)?;
     let plaintext_size = u64::try_from(plaintext.len())
         .map_err(|_| SyncError::Crypto("object size does not fit in u64".into()))?;
     let nonce = random_array::<NONCE_LEN>()?;
-    let header = ObjectHeader {
-        context: context.clone(),
-        plaintext_hash,
-        plaintext_size,
-        nonce,
-    };
     let mut bytes = Zeroizing::new(Vec::with_capacity(V2_OBJECT_HEADER_LEN));
     bytes.extend_from_slice(OBJECT_MAGIC);
     bytes.push(OBJECT_ENCRYPTION_VERSION as u8);
     bytes.push(OBJECT_ALGORITHM_XCHACHA20_POLY1305);
     bytes.extend_from_slice(&nonce);
-    let metadata = Zeroizing::new(encode_object_metadata(&header)?);
+    let metadata = Zeroizing::new(encode_object_metadata_parts(
+        context,
+        &plaintext_hash,
+        plaintext_size,
+        &nonce,
+    )?);
     let header_len = bytes.len();
     bytes.reserve(metadata.len() + plaintext.len() + TAG_LEN);
     bytes.extend_from_slice(&metadata);
@@ -774,7 +807,19 @@ pub fn seal_object(
         wrap_nonce: encode_base64(wrap_nonce),
         wrapped_dek: String::new(),
     };
-    let wrap_key = derive_context_key(vault_key.as_bytes(), OBJECT_WRAP_KDF_DOMAIN, context)?;
+    let derived_wrap_key;
+    let wrap_key = match prederived_wrap_key {
+        Some(wrap_key) => wrap_key,
+        None => {
+            let Some(vault_key) = vault_key else {
+                return Err(SyncError::Crypto(
+                    "missing vault key for object wrap".into(),
+                ));
+            };
+            derived_wrap_key = ObjectWrapKey::derive(vault_key, context)?;
+            &derived_wrap_key
+        }
+    };
     let wrap_aad = object_wrap_aad(
         encryption.version,
         object_hash.as_bytes(),
@@ -782,7 +827,7 @@ pub fn seal_object(
         context,
         &wrap_nonce,
     )?;
-    let wrapped_dek = aead_encrypt(&wrap_key[..], &wrap_nonce, &wrap_aad, &dek[..])?;
+    let wrapped_dek = aead_encrypt(&wrap_key.0[..], &wrap_nonce, &wrap_aad, &dek[..])?;
     encryption.wrapped_dek = encode_base64(wrapped_dek);
 
     Ok(SealedObject {
@@ -810,6 +855,45 @@ pub fn open_object(
     vault_key: &VaultKey,
     expected_context: &CryptoContext,
 ) -> Result<Vec<u8>, SyncError> {
+    open_object_inner(
+        object_bytes,
+        expected_plaintext_hash,
+        expected_plaintext_size,
+        encryption,
+        Some(vault_key),
+        expected_context,
+        None,
+    )
+}
+
+pub(crate) fn open_object_with_wrap_key(
+    object_bytes: &[u8],
+    expected_plaintext_hash: &str,
+    expected_plaintext_size: u64,
+    encryption: &EntryEncryption,
+    expected_context: &CryptoContext,
+    wrap_key: &ObjectWrapKey,
+) -> Result<Vec<u8>, SyncError> {
+    open_object_inner(
+        object_bytes,
+        expected_plaintext_hash,
+        expected_plaintext_size,
+        encryption,
+        None,
+        expected_context,
+        Some(wrap_key),
+    )
+}
+
+fn open_object_inner(
+    object_bytes: &[u8],
+    expected_plaintext_hash: &str,
+    expected_plaintext_size: u64,
+    encryption: &EntryEncryption,
+    vault_key: Option<&VaultKey>,
+    expected_context: &CryptoContext,
+    prederived_wrap_key: Option<&ObjectWrapKey>,
+) -> Result<Vec<u8>, SyncError> {
     let expected_plaintext_hash = parse_blake3_hash(expected_plaintext_hash)?;
     let entry = parse_entry_encryption(encryption)?;
     let parsed = parse_object(object_bytes)?;
@@ -823,11 +907,19 @@ pub fn open_object(
         return Err(SyncError::AuthenticationFailed);
     }
     let header_len = parsed.public_header_len();
-    let wrap_key = derive_context_key(
-        vault_key.as_bytes(),
-        OBJECT_WRAP_KDF_DOMAIN,
-        expected_context,
-    )?;
+    let derived_wrap_key;
+    let wrap_key = match prederived_wrap_key {
+        Some(wrap_key) => wrap_key,
+        None => {
+            let Some(vault_key) = vault_key else {
+                return Err(SyncError::Crypto(
+                    "missing vault key for object wrap".into(),
+                ));
+            };
+            derived_wrap_key = ObjectWrapKey::derive(vault_key, expected_context)?;
+            &derived_wrap_key
+        }
+    };
     let wrap_aad = object_wrap_aad(
         encryption.version,
         &entry.object_hash,
@@ -836,7 +928,7 @@ pub fn open_object(
         &entry.wrap_nonce,
     )?;
     let dek = Zeroizing::new(aead_decrypt(
-        &wrap_key[..],
+        &wrap_key.0[..],
         &entry.wrap_nonce,
         &wrap_aad,
         &entry.wrapped_dek,
@@ -953,8 +1045,37 @@ pub fn rewrap_entry_encryption(
     Ok(rewrapped)
 }
 
-fn parse_manifest(bytes: &[u8]) -> Result<(ManifestHeader, Vec<u8>), SyncError> {
-    let envelope: ManifestEnvelope = serde_json::from_slice(bytes)
+/// Parsed encrypted manifest envelope whose ciphertext has not been authenticated yet.
+pub(crate) struct ParsedManifestEnvelope {
+    pub(crate) header: ManifestHeader,
+    ciphertext: Vec<u8>,
+}
+
+impl ParsedManifestEnvelope {
+    pub(crate) fn open(
+        self,
+        vault_key: &VaultKey,
+        expected_context: &CryptoContext,
+    ) -> Result<Vec<u8>, SyncError> {
+        let header = self.header;
+        let context = header.context();
+        let key = derive_context_key(vault_key.as_bytes(), MANIFEST_KDF_DOMAIN, &context)?;
+        let aad = manifest_aad(&header)?;
+        let mut plaintext = Zeroizing::new(aead_decrypt(
+            &key[..],
+            &header.nonce,
+            &aad,
+            &self.ciphertext,
+        )?);
+        if &context != expected_context {
+            return Err(SyncError::CryptoContextMismatch);
+        }
+        Ok(std::mem::take(&mut *plaintext))
+    }
+}
+
+pub(crate) fn parse_manifest_envelope(bytes: &[u8]) -> Result<ParsedManifestEnvelope, SyncError> {
+    let envelope: ManifestEnvelope<'_> = serde_json::from_slice(bytes)
         .map_err(|_| SyncError::InvalidManifest("invalid encrypted manifest JSON".into()))?;
     if envelope.format != MANIFEST_FORMAT {
         return Err(SyncError::InvalidManifest(
@@ -974,22 +1095,22 @@ fn parse_manifest(bytes: &[u8]) -> Result<(ManifestHeader, Vec<u8>), SyncError> 
     }
     let nonce = decode_manifest_fixed("manifest nonce", &envelope.nonce)?;
     let ciphertext = STANDARD_NO_PAD
-        .decode(&envelope.ciphertext)
+        .decode(envelope.ciphertext.as_bytes())
         .map_err(|_| SyncError::InvalidManifest("invalid manifest ciphertext encoding".into()))?;
     if ciphertext.len() < TAG_LEN {
         return Err(SyncError::InvalidManifest(
             "manifest ciphertext is shorter than its authentication tag".into(),
         ));
     }
-    Ok((
-        ManifestHeader {
-            vault_id: envelope.vault_id,
+    Ok(ParsedManifestEnvelope {
+        header: ManifestHeader {
+            vault_id: envelope.vault_id.into_owned(),
             key_generation: envelope.key_generation,
-            keyset_id: envelope.keyset_id,
+            keyset_id: envelope.keyset_id.into_owned(),
             nonce,
         },
         ciphertext,
-    ))
+    })
 }
 
 fn manifest_aad(header: &ManifestHeader) -> Result<Vec<u8>, SyncError> {
@@ -1165,7 +1286,8 @@ pub(crate) fn aead_encrypt(
     plaintext: &[u8],
 ) -> Result<Vec<u8>, SyncError> {
     let cipher = new_cipher(key)?;
-    let mut buffer = plaintext.to_vec();
+    let mut buffer = Vec::with_capacity(plaintext.len() + TAG_LEN);
+    buffer.extend_from_slice(plaintext);
     cipher
         .encrypt_in_place(&XNonce::from(*nonce), aad, &mut buffer)
         .map_err(|_| SyncError::Crypto("AEAD encryption failed".into()))?;
@@ -1189,19 +1311,34 @@ pub(crate) fn aead_decrypt(
     Ok(std::mem::take(&mut *buffer))
 }
 
+#[cfg(test)]
 fn encode_object_metadata(header: &ObjectHeader) -> Result<Vec<u8>, SyncError> {
-    let vault_id = header.context.vault_id.as_bytes();
-    let keyset_id = header.context.keyset_id.as_bytes();
+    encode_object_metadata_parts(
+        &header.context,
+        &header.plaintext_hash,
+        header.plaintext_size,
+        &header.nonce,
+    )
+}
+
+fn encode_object_metadata_parts(
+    context: &CryptoContext,
+    plaintext_hash: &[u8; KEY_LEN],
+    plaintext_size: u64,
+    nonce: &[u8; NONCE_LEN],
+) -> Result<Vec<u8>, SyncError> {
+    let vault_id = context.vault_id.as_bytes();
+    let keyset_id = context.keyset_id.as_bytes();
     let vault_id_len = u16::try_from(vault_id.len())
         .map_err(|_| SyncError::Crypto("vault identifier is too long".into()))?;
     let keyset_id_len = u16::try_from(keyset_id.len())
         .map_err(|_| SyncError::Crypto("keyset identifier is too long".into()))?;
     let mut bytes =
         Vec::with_capacity(OBJECT_METADATA_FIXED_LEN + vault_id.len() + keyset_id.len());
-    bytes.extend_from_slice(&header.context.key_generation.to_be_bytes());
-    bytes.extend_from_slice(&header.plaintext_size.to_be_bytes());
-    bytes.extend_from_slice(&header.plaintext_hash);
-    bytes.extend_from_slice(&header.nonce);
+    bytes.extend_from_slice(&context.key_generation.to_be_bytes());
+    bytes.extend_from_slice(&plaintext_size.to_be_bytes());
+    bytes.extend_from_slice(plaintext_hash);
+    bytes.extend_from_slice(nonce);
     bytes.extend_from_slice(&vault_id_len.to_be_bytes());
     bytes.extend_from_slice(&keyset_id_len.to_be_bytes());
     bytes.extend_from_slice(vault_id);

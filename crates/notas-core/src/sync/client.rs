@@ -12,7 +12,7 @@ use object_store::{
 use crate::config::S3Config;
 
 use super::SyncError;
-use super::manifest::{manifest_path, object_path};
+use super::manifest::{ObjectPathBase, manifest_path, object_path};
 
 /// Result of attempting to write the manifest with a precondition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +125,24 @@ pub async fn get_blob(
     hash: &str,
 ) -> Result<Vec<u8>, SyncError> {
     let path = object_path(prefix, hash);
-    let result = match store.get(&path).await {
+    get_blob_at(store, &path, hash).await
+}
+
+pub(crate) async fn get_blob_in(
+    store: &dyn ObjectStore,
+    base: &ObjectPathBase,
+    hash: &str,
+) -> Result<Vec<u8>, SyncError> {
+    let path = base.object_path(hash)?;
+    get_blob_at(store, &path, hash).await
+}
+
+async fn get_blob_at(
+    store: &dyn ObjectStore,
+    path: &object_store::path::Path,
+    hash: &str,
+) -> Result<Vec<u8>, SyncError> {
+    let result = match store.get(path).await {
         Ok(result) => result,
         Err(ObjectStoreError::NotFound { .. }) => {
             return Err(SyncError::MissingObject {
@@ -153,8 +170,27 @@ pub async fn put_blob_if_missing(
     bytes: Vec<u8>,
 ) -> Result<(), SyncError> {
     let path = object_path(prefix, hash);
-    match store.head(&path).await {
-        Ok(_) => return get_blob(store, prefix, hash).await.map(|_| ()),
+    put_blob_if_missing_at(store, &path, hash, bytes).await
+}
+
+pub(crate) async fn put_blob_if_missing_in(
+    store: &dyn ObjectStore,
+    base: &ObjectPathBase,
+    hash: &str,
+    bytes: Vec<u8>,
+) -> Result<(), SyncError> {
+    let path = base.object_path(hash)?;
+    put_blob_if_missing_at(store, &path, hash, bytes).await
+}
+
+async fn put_blob_if_missing_at(
+    store: &dyn ObjectStore,
+    path: &object_store::path::Path,
+    hash: &str,
+    bytes: Vec<u8>,
+) -> Result<(), SyncError> {
+    match store.head(path).await {
+        Ok(_) => return get_blob_at(store, path, hash).await.map(|_| ()),
         Err(ObjectStoreError::NotFound { .. }) => {}
         Err(error) => return Err(error.into()),
     }
@@ -162,13 +198,10 @@ pub async fn put_blob_if_missing(
         mode: PutMode::Create,
         ..Default::default()
     };
-    match store
-        .put_opts(&path, PutPayload::from(bytes), options)
-        .await
-    {
+    match store.put_opts(path, PutPayload::from(bytes), options).await {
         Ok(_) => Ok(()),
         Err(ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. }) => {
-            get_blob(store, prefix, hash).await.map(|_| ())
+            get_blob_at(store, path, hash).await.map(|_| ())
         }
         Err(error) => Err(error.into()),
     }

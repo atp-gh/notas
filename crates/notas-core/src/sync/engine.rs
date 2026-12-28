@@ -17,7 +17,7 @@ use super::crypto::{self, CryptoContext, MANIFEST_FORMAT};
 use super::keystore::VaultSecrets;
 use super::manifest::{
     ENCRYPTED_MANIFEST_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION, Manifest, ManifestEntry,
-    manifest_fingerprint,
+    ObjectPathBase, manifest_fingerprint, manifest_fingerprint_from_bytes,
 };
 use super::state::{CachedFile, LocalSyncState, load_sync_state, save_sync_state};
 use crate::config::device_short_id;
@@ -150,40 +150,36 @@ pub enum SyncOutcome {
 }
 
 struct UploadSource {
-    target_path: String,
-    source_path: String,
+    path: String,
     plaintext_hash: String,
     bytes: Option<Vec<u8>>,
 }
 
 impl UploadSource {
-    fn local(target_path: &str, plaintext_hash: &str) -> Self {
+    fn local(path: &str, plaintext_hash: &str) -> Self {
         Self {
-            target_path: target_path.to_string(),
-            source_path: target_path.to_string(),
+            path: path.to_string(),
             plaintext_hash: plaintext_hash.to_string(),
             bytes: None,
         }
     }
 
-    fn bytes(target_path: &str, plaintext_hash: &str, bytes: Vec<u8>) -> Self {
+    fn bytes(path: &str, plaintext_hash: &str, bytes: Vec<u8>) -> Self {
         Self {
-            target_path: target_path.to_string(),
-            source_path: target_path.to_string(),
+            path: path.to_string(),
             plaintext_hash: plaintext_hash.to_string(),
             bytes: Some(bytes),
         }
     }
 }
 
-type LocalScan = (BTreeMap<String, String>, BTreeMap<String, u64>);
-
 struct SyncPass {
     planned_at: i64,
     prior_vault_id: Option<String>,
     prior_last_synced_at: Option<i64>,
     local_hashes: BTreeMap<String, String>,
-    local_sizes: BTreeMap<String, u64>,
+    /// Whether the file fingerprint cache changed during the local scan.
+    files_changed: bool,
     manifest_base: Manifest,
     version: Option<UpdateVersion>,
     new_manifest: Manifest,
@@ -316,7 +312,7 @@ impl SyncPass {
                 .values()
                 .map(|source| UploadFingerprint {
                     hash: &source.plaintext_hash,
-                    source_path: &source.source_path,
+                    source_path: &source.path,
                 })
                 .collect(),
             conflicts: self
@@ -351,7 +347,11 @@ impl SyncPass {
         })
     }
 
-    fn preserve_deletions(&mut self, options: &SyncOptions<'_>) -> Result<(), SyncError> {
+    fn preserve_deletions(
+        &mut self,
+        options: &SyncOptions<'_>,
+        files: &BTreeMap<String, CachedFile>,
+    ) -> Result<(), SyncError> {
         let planned = self.deletions.clone();
         for deletion in planned {
             match deletion.direction {
@@ -377,7 +377,7 @@ impl SyncPass {
                         .get(&deletion.path)
                         .cloned()
                         .ok_or(SyncError::PlanChanged)?;
-                    let size = self.local_sizes.get(&deletion.path).copied().unwrap_or(0);
+                    let size = files.get(&deletion.path).map_or(0, |file| file.size);
                     self.deletes.retain(|path| path != &deletion.path);
                     self.report
                         .deleted_local_paths
@@ -457,7 +457,7 @@ pub async fn resolve_sync(
     }
 
     if resolution == DeletionResolution::Preserve {
-        pass.preserve_deletions(&planned_options)?;
+        pass.preserve_deletions(&planned_options, &state.files)?;
     }
     match execute_pass(store, &planned_options, &mut state, pass).await {
         Ok(Execution::Completed(report)) => Ok(report),
@@ -543,11 +543,21 @@ pub async fn restore_vault(
     }
     let mut files = BTreeMap::new();
     let mut downloaded_paths = Vec::with_capacity(manifest.active_count());
+    let mut wrap_key = None;
+    let object_paths = ObjectPathBase::for_prefix(options.prefix);
     for entries in paths_by_object.into_values() {
         let Some((_, first_entry)) = entries.first().copied() else {
             continue;
         };
-        let bytes = download_entry(store, options, &manifest, first_entry).await?;
+        let bytes = download_entry(
+            store,
+            options,
+            &manifest,
+            first_entry,
+            &mut wrap_key,
+            &object_paths,
+        )
+        .await?;
         for (path, entry) in entries {
             if entry.hash != first_entry.hash || entry.size != first_entry.size {
                 return Err(SyncError::InvalidManifest(
@@ -650,7 +660,7 @@ async fn prepare_pass(
     let prior_vault_id = state.vault_id.clone();
     let prior_last_synced_at = state.last_synced_at;
     let fresh = state.vault_id.is_none() && state.base.is_empty() && state.last_synced_at.is_none();
-    let (local_hashes, local_sizes) = scan_local(options.vault_root, &mut state.files)?;
+    let (local_hashes, files_changed) = scan_local(options.vault_root, &mut state.files)?;
     let remote = client::fetch_manifest(store, options.prefix).await?;
     let (manifest_base, version, known_fingerprint) = match remote {
         Some((bytes, version)) => {
@@ -730,7 +740,7 @@ async fn prepare_pass(
             prior_vault_id,
             prior_last_synced_at,
             local_hashes,
-            local_sizes,
+            files_changed,
             manifest_base: Manifest::new(""),
             version,
             new_manifest: manifest_base,
@@ -754,7 +764,7 @@ async fn prepare_pass(
         prior_vault_id,
         prior_last_synced_at,
         local_hashes,
-        local_sizes,
+        files_changed,
         manifest_base,
         version,
         new_manifest,
@@ -770,14 +780,30 @@ async fn prepare_pass(
     if manifest_missing {
         // A missing manifest is never evidence that local files were deleted remotely.
         let local_hashes = std::mem::take(&mut pass.local_hashes);
-        let local_sizes = std::mem::take(&mut pass.local_sizes);
+        let encrypted = pass.new_manifest.schema_version == ENCRYPTED_MANIFEST_SCHEMA_VERSION;
+        let mut entries = Vec::with_capacity(local_hashes.len());
+        let mut uploads = Vec::with_capacity(local_hashes.len());
+        pass.report.uploaded_paths.reserve(local_hashes.len());
         for (path, hash) in &local_hashes {
-            let size = local_sizes.get(path).copied().unwrap_or(0);
-            pass.plan_upload(path, hash, size, options.device_id);
+            let size = state.files.get(path).map_or(0, |file| file.size);
+            let upload_key = if encrypted {
+                path.clone()
+            } else {
+                hash.clone()
+            };
+            uploads.push((upload_key, UploadSource::local(path, hash)));
+            entries.push((
+                path.clone(),
+                ManifestEntry::active(hash, size, options.now, options.device_id),
+            ));
+            pass.report.uploaded += 1;
+            pass.report.uploaded_paths.push(path.clone());
         }
+        // The manifest entries are already sorted by path, so their BTreeMap is built in one pass.
+        pass.uploads = uploads.into_iter().collect();
+        pass.new_manifest.entries = entries.into_iter().collect();
         pass.report.initialized_empty = local_hashes.is_empty();
         pass.local_hashes = local_hashes;
-        pass.local_sizes = local_sizes;
     } else {
         enum Change {
             DeleteLocal {
@@ -828,7 +854,7 @@ async fn prepare_pass(
             let remote_active = remote_entry
                 .filter(|entry| !entry.is_tombstone())
                 .map(|entry| entry.hash.as_str());
-            let local_size = pass.local_sizes.get(path).copied().unwrap_or(0);
+            let local_size = state.files.get(path).map_or(0, |file| file.size);
 
             match (local, base) {
                 // Local unchanged since the last successful sync.
@@ -1019,6 +1045,8 @@ async fn execute_pass(
     // Fetch and authenticate every needed remote blob before touching local files.
     let mut download_bytes: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut fetched_blobs: BTreeMap<(&str, &str), Vec<u8>> = BTreeMap::new();
+    let mut download_wrap_key = None;
+    let object_paths = ObjectPathBase::for_prefix(options.prefix);
     for (path, hash) in &pass.downloads {
         let entry = pass.manifest_base.entries.get(path).ok_or_else(|| {
             SyncError::InvalidManifest(format!("missing download entry {path:?}"))
@@ -1027,12 +1055,33 @@ async fn execute_pass(
         let bytes = if let Some(existing) = fetched_blobs.get(&cache_key) {
             existing.clone()
         } else {
-            let bytes = download_entry(store, options, &pass.manifest_base, entry).await?;
+            let bytes = download_entry(
+                store,
+                options,
+                &pass.manifest_base,
+                entry,
+                &mut download_wrap_key,
+                &object_paths,
+            )
+            .await?;
             fetched_blobs.insert(cache_key, bytes.clone());
             bytes
         };
         download_bytes.push((path.clone(), hash.clone(), bytes));
     }
+
+    // Derive the per-context wrap key once instead of running HKDF-SHA256 for every upload.
+    let upload_crypto = if pass.new_manifest.schema_version == ENCRYPTED_MANIFEST_SCHEMA_VERSION
+        && !pass.uploads.is_empty()
+    {
+        let security = options.security.ok_or(SyncError::EncryptionRequired)?;
+        Some((
+            security,
+            crypto::ObjectWrapKey::derive(security.vault_key(), security.context())?,
+        ))
+    } else {
+        None
+    };
 
     // Read and upload every new blob (verified against its hash) before local mutations.
     for source in pass.uploads.values() {
@@ -1040,40 +1089,35 @@ async fn execute_pass(
             Some(bytes) => {
                 if blake3_hex(bytes) != source.plaintext_hash {
                     return Err(SyncError::LocalChanged {
-                        path: source.source_path.clone(),
+                        path: source.path.clone(),
                     });
                 }
                 bytes.clone()
             }
-            None => read_local_verified(
-                options.vault_root,
-                &source.source_path,
-                &source.plaintext_hash,
-            )?,
+            None => read_local_verified(options.vault_root, &source.path, &source.plaintext_hash)?,
         };
         if pass.new_manifest.schema_version == ENCRYPTED_MANIFEST_SCHEMA_VERSION {
-            let security = options.security.ok_or(SyncError::EncryptionRequired)?;
-            let sealed = crypto::seal_object(
+            let (security, wrap_key) = upload_crypto
+                .as_ref()
+                .ok_or(SyncError::EncryptionRequired)?;
+            let sealed = crypto::seal_object_with_wrap_key(
                 &bytes,
                 &source.plaintext_hash,
-                security.vault_key(),
                 security.context(),
+                wrap_key,
             )?;
-            client::put_blob_if_missing(store, options.prefix, &sealed.object_hash, sealed.bytes)
+            client::put_blob_if_missing_in(store, &object_paths, &sealed.object_hash, sealed.bytes)
                 .await?;
             let entry = pass
                 .new_manifest
                 .entries
-                .get_mut(&source.target_path)
+                .get_mut(&source.path)
                 .ok_or_else(|| {
-                    SyncError::InvalidManifest(format!(
-                        "missing upload entry {:?}",
-                        source.target_path
-                    ))
+                    SyncError::InvalidManifest(format!("missing upload entry {:?}", source.path))
                 })?;
             entry.encryption = Some(sealed.encryption);
         } else {
-            client::put_blob_if_missing(store, options.prefix, &source.plaintext_hash, bytes)
+            client::put_blob_if_missing_in(store, &object_paths, &source.plaintext_hash, bytes)
                 .await?;
         }
     }
@@ -1100,8 +1144,11 @@ async fn execute_pass(
         state.files.remove(path);
     }
 
+    let mut encoded_fingerprint = None;
     if pass.report.manifest_written {
-        let manifest_bytes = encode_manifest_for_storage(&pass.new_manifest, options.security)?;
+        let (manifest_bytes, fingerprint) =
+            encode_manifest_for_storage(&pass.new_manifest, options.security)?;
+        encoded_fingerprint = fingerprint;
         match client::put_manifest(store, options.prefix, manifest_bytes, pass.version.clone())
             .await?
         {
@@ -1110,15 +1157,41 @@ async fn execute_pass(
         }
     }
 
-    state.vault_id = Some(pass.new_manifest.vault_id.clone());
-    if let Some(security) = options.security {
-        state.protocol_version = ENCRYPTED_MANIFEST_SCHEMA_VERSION;
-        state.key_generation = security.context().key_generation;
-        state.keyset_id = Some(security.context().keyset_id.clone());
-        state.device_alias = Some(security.device_identity().alias.clone());
+    let mut state_changed = pass.files_changed
+        || !pass.uploads.is_empty()
+        || !pass.downloads.is_empty()
+        || !pass.deletes.is_empty()
+        || !pass.conflict_writes.is_empty()
+        || pass.report.manifest_written;
+    if state.vault_id.as_deref() != Some(pass.new_manifest.vault_id.as_str()) {
+        state.vault_id = Some(pass.new_manifest.vault_id.clone());
+        state_changed = true;
     }
-    state.manifest_revision = pass.new_manifest.revision;
-    state.manifest_fingerprint =
+    if let Some(security) = options.security {
+        let context = security.context();
+        let alias = security.device_identity().alias.as_str();
+        if state.protocol_version != ENCRYPTED_MANIFEST_SCHEMA_VERSION {
+            state.protocol_version = ENCRYPTED_MANIFEST_SCHEMA_VERSION;
+            state_changed = true;
+        }
+        if state.key_generation != context.key_generation {
+            state.key_generation = context.key_generation;
+            state_changed = true;
+        }
+        if state.keyset_id.as_deref() != Some(context.keyset_id.as_str()) {
+            state.keyset_id = Some(context.keyset_id.clone());
+            state_changed = true;
+        }
+        if state.device_alias.as_deref() != Some(alias) {
+            state.device_alias = Some(alias.to_string());
+            state_changed = true;
+        }
+    }
+    if state.manifest_revision != pass.new_manifest.revision {
+        state.manifest_revision = pass.new_manifest.revision;
+        state_changed = true;
+    }
+    let new_manifest_fingerprint =
         if pass.new_manifest.schema_version == ENCRYPTED_MANIFEST_SCHEMA_VERSION {
             if !pass.report.manifest_written {
                 if let Some(fingerprint) = pass.known_fingerprint.take() {
@@ -1127,16 +1200,30 @@ async fn execute_pass(
                     Some(manifest_fingerprint(&pass.new_manifest)?)
                 }
             } else {
-                Some(manifest_fingerprint(&pass.new_manifest)?)
+                match encoded_fingerprint {
+                    Some(fingerprint) => Some(fingerprint),
+                    None => Some(manifest_fingerprint(&pass.new_manifest)?),
+                }
             }
         } else {
             None
         };
+    if state.manifest_fingerprint != new_manifest_fingerprint {
+        state.manifest_fingerprint = new_manifest_fingerprint;
+        state_changed = true;
+    }
     if !pass.new_manifest.matches_active(&state.base) {
         state.base = pass.new_manifest.active_entries();
+        state_changed = true;
     }
-    state.last_synced_at = Some(options.now);
-    save_sync_state(options.state_path, state)?;
+    if state.last_synced_at != Some(options.now) {
+        state.last_synced_at = Some(options.now);
+        state_changed = true;
+    }
+    // A convergence pass whose persisted state is unchanged needs no state write.
+    if state_changed {
+        save_sync_state(options.state_path, state)?;
+    }
     Ok(Execution::Completed(pass.report))
 }
 
@@ -1187,16 +1274,38 @@ fn blake3_hex(bytes: &[u8]) -> String {
 pub(crate) fn scan_local(
     root: &Path,
     cache: &mut BTreeMap<String, CachedFile>,
-) -> Result<LocalScan, SyncError> {
+) -> Result<(BTreeMap<String, String>, bool), SyncError> {
     let entries = vault::scan_files(root)?;
-    let mut hashes = BTreeMap::new();
-    let mut sizes = BTreeMap::new();
+    // Both the scanned entries and the cache are sorted by path, so a merge walk avoids a
+    // tree lookup per file and rebuilds the cache without stale entries.
+    let mut old_cache = std::mem::take(cache).into_iter().peekable();
+    let mut hashes = Vec::with_capacity(entries.len());
+    let mut files = Vec::with_capacity(entries.len());
+    let mut cache_changed = false;
     for entry in entries {
-        let hash = match cache.get(&entry.rel_path) {
-            Some(cached) if cached.size == entry.size && cached.mtime_ns == entry.mtime_ns => {
-                cached.hash.clone()
+        while old_cache
+            .peek()
+            .is_some_and(|(path, _)| path.as_str() < entry.rel_path.as_str())
+        {
+            old_cache.next();
+            cache_changed = true;
+        }
+        let cached = match old_cache.peek() {
+            Some((path, _)) if path == &entry.rel_path => old_cache.next().map(|(_, file)| file),
+            _ => {
+                cache_changed = true;
+                None
+            }
+        };
+        match cached {
+            Some(existing)
+                if existing.size == entry.size && existing.mtime_ns == entry.mtime_ns =>
+            {
+                hashes.push((entry.rel_path.clone(), existing.hash.clone()));
+                files.push((entry.rel_path, existing));
             }
             _ => {
+                cache_changed = true;
                 let bytes = match std::fs::read(&entry.abs_path) {
                     Ok(bytes) => bytes,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1212,22 +1321,23 @@ pub(crate) fn scan_local(
                     }
                 };
                 let hash = blake3_hex(&bytes);
-                cache.insert(
-                    entry.rel_path.clone(),
+                hashes.push((entry.rel_path.clone(), hash.clone()));
+                files.push((
+                    entry.rel_path,
                     CachedFile {
                         size: entry.size,
                         mtime_ns: entry.mtime_ns,
-                        hash: hash.clone(),
+                        hash,
                     },
-                );
-                hash
+                ));
             }
-        };
-        hashes.insert(entry.rel_path.clone(), hash);
-        sizes.insert(entry.rel_path, entry.size);
+        }
     }
-    cache.retain(|path, _| hashes.contains_key(path));
-    Ok((hashes, sizes))
+    if old_cache.peek().is_some() {
+        cache_changed = true;
+    }
+    *cache = files.into_iter().collect();
+    Ok((hashes.into_iter().collect(), cache_changed))
 }
 
 fn ensure_local_absent(root: &Path, rel: &str) -> Result<(), SyncError> {
@@ -1304,35 +1414,48 @@ async fn download_entry(
     options: &SyncOptions<'_>,
     manifest: &Manifest,
     entry: &ManifestEntry,
+    wrap_key: &mut Option<crypto::ObjectWrapKey>,
+    object_paths: &ObjectPathBase,
 ) -> Result<Vec<u8>, SyncError> {
     if manifest.schema_version == MANIFEST_SCHEMA_VERSION {
-        return client::get_blob(store, options.prefix, &entry.hash).await;
+        return client::get_blob_in(store, object_paths, &entry.hash).await;
     }
     let security = options.security.ok_or(SyncError::EncryptionRequired)?;
     let encryption = entry.encryption.as_ref().ok_or_else(|| {
         SyncError::InvalidManifest("encrypted entry is missing object metadata".into())
     })?;
-    let bytes = client::get_blob(store, options.prefix, &encryption.object_hash).await?;
-    crypto::open_object(
+    let bytes = client::get_blob_in(store, object_paths, &encryption.object_hash).await?;
+    if wrap_key.is_none() {
+        *wrap_key = Some(crypto::ObjectWrapKey::derive(
+            security.vault_key(),
+            security.context(),
+        )?);
+    }
+    let Some(wrap_key) = wrap_key.as_ref() else {
+        return Err(SyncError::Crypto("missing object wrap key".into()));
+    };
+    crypto::open_object_with_wrap_key(
         &bytes,
         &entry.hash,
         entry.size,
         encryption,
-        security.vault_key(),
         security.context(),
+        wrap_key,
     )
 }
 
 pub(crate) fn encode_manifest_for_storage(
     manifest: &Manifest,
     security: Option<&VaultSecrets>,
-) -> Result<Vec<u8>, SyncError> {
+) -> Result<(Vec<u8>, Option<String>), SyncError> {
     validate_manifest(manifest)?;
     let logical = serde_json::to_vec(manifest)
         .map_err(|error| SyncError::Other(format!("failed to serialize manifest: {error}")))?;
     if manifest.schema_version == ENCRYPTED_MANIFEST_SCHEMA_VERSION {
         let security = security.ok_or(SyncError::EncryptionRequired)?;
-        crypto::seal_manifest(&logical, security.vault_key(), security.context())
+        let fingerprint = manifest_fingerprint_from_bytes(&logical);
+        let bytes = crypto::seal_manifest(&logical, security.vault_key(), security.context())?;
+        Ok((bytes, Some(fingerprint)))
     } else {
         if security.is_some() {
             return Err(SyncError::ProtocolMismatch {
@@ -1340,7 +1463,7 @@ pub(crate) fn encode_manifest_for_storage(
                 found: MANIFEST_SCHEMA_VERSION,
             });
         }
-        Ok(logical)
+        Ok((logical, None))
     }
 }
 
@@ -1354,41 +1477,61 @@ pub(crate) fn decode_remote_manifest(
     bytes: &[u8],
     security: Option<&VaultSecrets>,
 ) -> Result<(Manifest, Option<CryptoContext>), SyncError> {
+    if let Some(security) = security {
+        return match crypto::parse_manifest_envelope(bytes) {
+            Ok(envelope) => {
+                let context = envelope.header.context();
+                if &context != security.context() {
+                    if context.vault_id == security.context().vault_id
+                        && context.key_generation > security.context().key_generation
+                    {
+                        return Err(SyncError::KeysetChanged);
+                    }
+                    return Err(SyncError::CryptoContextMismatch);
+                }
+                let plaintext = envelope.open(security.vault_key(), security.context())?;
+                let manifest = serde_json::from_slice(&plaintext).map_err(|error| {
+                    SyncError::InvalidManifest(format!(
+                        "failed to parse encrypted manifest: {error}"
+                    ))
+                })?;
+                Ok((manifest, Some(context)))
+            }
+            Err(envelope_error) => {
+                if probe_manifest_format(bytes) == Some(MANIFEST_FORMAT) {
+                    Err(envelope_error)
+                } else {
+                    Err(SyncError::ProtocolMismatch {
+                        expected: ENCRYPTED_MANIFEST_SCHEMA_VERSION,
+                        found: MANIFEST_SCHEMA_VERSION,
+                    })
+                }
+            }
+        };
+    }
+    // Plaintext sync parses the manifest directly; the format probe runs only on the error path
+    // so an encrypted vault is still reported as EncryptionRequired.
+    match decode_legacy_manifest(bytes) {
+        Ok(manifest) => Ok((manifest, None)),
+        Err(error) => {
+            if probe_manifest_format(bytes) == Some(MANIFEST_FORMAT) {
+                Err(SyncError::EncryptionRequired)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn probe_manifest_format(bytes: &[u8]) -> Option<&str> {
     #[derive(Deserialize)]
     struct ManifestProbe<'a> {
         format: Option<&'a str>,
     }
 
-    let probe: ManifestProbe<'_> =
-        serde_json::from_slice(bytes).unwrap_or(ManifestProbe { format: None });
-    if probe.format == Some(MANIFEST_FORMAT) {
-        let header = crypto::ManifestHeader::peek(bytes)?;
-        let context = header.context();
-        let Some(security) = security else {
-            return Err(SyncError::EncryptionRequired);
-        };
-        if &context != security.context() {
-            if context.vault_id == security.context().vault_id
-                && context.key_generation > security.context().key_generation
-            {
-                return Err(SyncError::KeysetChanged);
-            }
-            return Err(SyncError::CryptoContextMismatch);
-        }
-        let plaintext = crypto::open_manifest(bytes, security.vault_key(), security.context())?;
-        let manifest = serde_json::from_slice(&plaintext).map_err(|error| {
-            SyncError::InvalidManifest(format!("failed to parse encrypted manifest: {error}"))
-        })?;
-        return Ok((manifest, Some(context)));
-    }
-
-    if security.is_some() {
-        return Err(SyncError::ProtocolMismatch {
-            expected: ENCRYPTED_MANIFEST_SCHEMA_VERSION,
-            found: MANIFEST_SCHEMA_VERSION,
-        });
-    }
-    Ok((decode_legacy_manifest(bytes)?, None))
+    serde_json::from_slice::<ManifestProbe<'_>>(bytes)
+        .ok()
+        .and_then(|probe| probe.format)
 }
 
 fn authorize_device(
@@ -1510,9 +1653,7 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), SyncError> {
         if !vault::is_valid_rel_path(path) {
             return Err(SyncError::InvalidManifest(format!("invalid path {path:?}")));
         }
-        if !entry.is_tombstone()
-            && (entry.hash.len() != 64 || !entry.hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
+        if !entry.is_tombstone() && !is_valid_hex_hash(&entry.hash) {
             return Err(SyncError::InvalidManifest(format!(
                 "invalid content hash for {path:?}"
             )));
@@ -1533,11 +1674,7 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), SyncError> {
                 )));
             }
             (ENCRYPTED_MANIFEST_SCHEMA_VERSION, false, Some(encryption))
-                if encryption.object_hash.len() != 64
-                    || !encryption
-                        .object_hash
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit()) =>
+                if !is_valid_hex_hash(&encryption.object_hash) =>
             {
                 return Err(SyncError::InvalidManifest(format!(
                     "encrypted entry {path:?} has an invalid object hash"
@@ -1563,6 +1700,24 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), SyncError> {
         }
     }
     Ok(())
+}
+
+const HEX_DIGITS: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut index = 0usize;
+    while index < 256 {
+        let byte = index as u8;
+        table[index] = (byte >= b'0' && byte <= b'9')
+            || (byte >= b'a' && byte <= b'f')
+            || (byte >= b'A' && byte <= b'F');
+        index += 1;
+    }
+    table
+};
+
+fn is_valid_hex_hash(hash: &str) -> bool {
+    let bytes = hash.as_bytes();
+    bytes.len() == 64 && bytes.iter().all(|&byte| HEX_DIGITS[byte as usize])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

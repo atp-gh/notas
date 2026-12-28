@@ -98,11 +98,27 @@ pub fn is_markdown_filename(name: &str) -> bool {
 /// Rejects empty paths, absolute paths, `.`/`..` components, backslashes, NUL bytes,
 /// and hidden components.
 pub fn is_valid_rel_path(rel: &str) -> bool {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+    let bytes = rel.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'/' {
         return false;
     }
-    rel.split('/')
-        .all(|part| !part.is_empty() && part != "." && part != ".." && !is_hidden_name(part))
+    let mut component_start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' | 0 => return false,
+            b'/' => {
+                if index == component_start || bytes[component_start] == b'.' {
+                    return false;
+                }
+                component_start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    // Rejects a trailing slash and dot-only or hidden last components.
+    component_start < bytes.len() && bytes[component_start] != b'.'
 }
 
 /// Validate a vault-relative path and convert it to a platform path.
@@ -200,7 +216,11 @@ fn scan_internal(root: &Path, notes_only: bool) -> Result<(Vec<FileEntry>, Vec<S
             let rel = if dir_rel.is_empty() {
                 name_str.to_string()
             } else {
-                format!("{dir_rel}/{name_str}")
+                let mut rel = String::with_capacity(dir_rel.len() + 1 + name_str.len());
+                rel.push_str(&dir_rel);
+                rel.push('/');
+                rel.push_str(name_str);
+                rel
             };
             let abs = entry.path();
             if file_type.is_dir() {
@@ -228,8 +248,10 @@ fn scan_internal(root: &Path, notes_only: bool) -> Result<(Vec<FileEntry>, Vec<S
         }
     }
 
-    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    dirs.sort();
+    // Relative paths are unique within a vault, so an unstable sort avoids the auxiliary
+    // buffer and bookkeeping of the stable sort.
+    files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    dirs.sort_unstable();
     Ok((files, dirs))
 }
 

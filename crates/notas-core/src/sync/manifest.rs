@@ -88,16 +88,20 @@ fn tombstone_expired(entry: &ManifestEntry, now: i64) -> bool {
     })
 }
 
+pub(crate) fn manifest_fingerprint_from_bytes(logical: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(MANIFEST_FINGERPRINT_DOMAIN);
+    hasher.update(logical);
+    hasher.finalize().to_hex().to_string()
+}
+
 pub(crate) fn manifest_fingerprint(manifest: &Manifest) -> Result<String, SyncError> {
     let logical = serde_json::to_vec(manifest).map_err(|error| {
         SyncError::Other(format!(
             "failed to serialize logical manifest fingerprint: {error}"
         ))
     })?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(MANIFEST_FINGERPRINT_DOMAIN);
-    hasher.update(&logical);
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(manifest_fingerprint_from_bytes(&logical))
 }
 
 impl Manifest {
@@ -142,12 +146,21 @@ impl Manifest {
 
     /// Whether the active entries are exactly `base` without allocating a new map.
     pub(crate) fn matches_active(&self, base: &BTreeMap<String, String>) -> bool {
-        self.active_count() == base.len()
-            && self
-                .entries
-                .iter()
-                .filter(|(_, entry)| !entry.is_tombstone())
-                .all(|(path, entry)| base.get(path) == Some(&entry.hash))
+        // Both maps are sorted by path, so a merge walk compares them in O(n) without
+        // per-entry tree lookups.
+        let mut base_entries = base.iter();
+        for (path, entry) in &self.entries {
+            if entry.is_tombstone() {
+                continue;
+            }
+            let Some((base_path, base_hash)) = base_entries.next() else {
+                return false;
+            };
+            if base_path != path || base_hash != &entry.hash {
+                return false;
+            }
+        }
+        base_entries.next().is_none()
     }
 
     /// Active path -> hash map.
@@ -187,6 +200,26 @@ pub fn manifest_path(prefix: &str) -> object_store::path::Path {
 /// Object key for a content-addressed blob under `prefix`.
 pub fn object_path(prefix: &str, hash: &str) -> object_store::path::Path {
     remote_path(prefix, [OBJECTS_DIR, hash])
+}
+
+/// Precomputed object namespace for repeated content-addressed blob lookups under one prefix.
+pub(crate) struct ObjectPathBase(object_store::path::Path);
+
+impl ObjectPathBase {
+    pub(crate) fn for_prefix(prefix: &str) -> Self {
+        Self(remote_path(prefix, [OBJECTS_DIR]))
+    }
+
+    pub(crate) fn object_path(&self, hash: &str) -> Result<object_store::path::Path, SyncError> {
+        let base = self.0.as_ref();
+        let mut raw = String::with_capacity(base.len() + 1 + hash.len());
+        raw.push_str(base);
+        raw.push('/');
+        raw.push_str(hash);
+        object_store::path::Path::parse(raw).map_err(|error| {
+            SyncError::Other(format!("invalid object path for hash {hash:?}: {error}"))
+        })
+    }
 }
 
 pub(crate) fn keyset_device_path(

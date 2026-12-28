@@ -118,13 +118,17 @@ pub(crate) fn fuzzy_title_hits(
     struct Candidate {
         index: usize,
         score: u32,
-        title_ranges: Vec<Range<usize>>,
-        folder_ranges: Vec<Range<usize>>,
     }
 
     let terms: Vec<String> = query
         .split_whitespace()
-        .map(|term| term.chars().flat_map(char::to_lowercase).collect())
+        .map(|term| {
+            if term.is_ascii() {
+                term.to_ascii_lowercase()
+            } else {
+                term.chars().flat_map(char::to_lowercase).collect()
+            }
+        })
         .collect();
     let mut candidates = Vec::new();
     for (index, note) in notes.iter().enumerate() {
@@ -133,17 +137,13 @@ pub(crate) fn fuzzy_title_hits(
         }
         let title = vault::note_title_ref(&note.rel_path);
         let folder = parent_folder(&note.rel_path);
-        let mut title_ranges = Vec::new();
-        let mut folder_ranges = Vec::new();
         let mut score = 0u32;
         let mut matched_all = true;
         for term in &terms {
-            if let Some(matched) = match_term(title, term) {
-                score += matched.score;
-                title_ranges.extend(matched.ranges);
-            } else if let Some(matched) = match_term(folder, term) {
-                score += matched.score + 4;
-                folder_ranges.extend(matched.ranges);
+            if let Some(matched) = match_score(title, term) {
+                score += matched;
+            } else if let Some(matched) = match_score(folder, term) {
+                score += matched + 4;
             } else {
                 matched_all = false;
                 break;
@@ -152,12 +152,7 @@ pub(crate) fn fuzzy_title_hits(
         if !matched_all || score == u32::MAX {
             continue;
         }
-        candidates.push(Candidate {
-            index,
-            score,
-            title_ranges,
-            folder_ranges,
-        });
+        candidates.push(Candidate { index, score });
     }
     candidates.sort_by(|left, right| {
         let left_note = &notes[left.index];
@@ -168,16 +163,29 @@ pub(crate) fn fuzzy_title_hits(
             .then_with(|| left_note.rel_path.cmp(&right_note.rel_path))
     });
     candidates.truncate(limit);
+    // Only the visible rows need highlight ranges; recomputing them after truncation avoids
+    // allocating range vectors for every candidate note on each keystroke.
     candidates
         .into_iter()
         .map(|candidate| {
             let note = &notes[candidate.index];
+            let title = vault::note_title_ref(&note.rel_path);
+            let folder = parent_folder(&note.rel_path);
+            let mut title_ranges = Vec::new();
+            let mut folder_ranges = Vec::new();
+            for term in &terms {
+                if let Some(matched) = match_term(title, term) {
+                    title_ranges.extend(matched.ranges);
+                } else if let Some(matched) = match_term(folder, term) {
+                    folder_ranges.extend(matched.ranges);
+                }
+            }
             TitleHit {
                 path: note.rel_path.clone(),
-                title: vault::note_title_ref(&note.rel_path).to_string(),
-                folder: parent_folder(&note.rel_path).to_string(),
-                title_ranges: merge_ranges(candidate.title_ranges),
-                folder_ranges: merge_ranges(candidate.folder_ranges),
+                title: title.to_string(),
+                folder: folder.to_string(),
+                title_ranges: merge_ranges(title_ranges),
+                folder_ranges: merge_ranges(folder_ranges),
             }
         })
         .collect()
@@ -282,6 +290,63 @@ pub(crate) fn highlight_ranges(text: &str, terms: &[&str]) -> Vec<Range<usize>> 
 struct TermMatch {
     score: u32,
     ranges: Vec<Range<usize>>,
+}
+
+/// Score-only variant of [`match_term`] for scanning candidates without allocating ranges.
+fn match_score(haystack: &str, needle_lower: &str) -> Option<u32> {
+    if haystack.is_empty() || needle_lower.is_empty() {
+        return None;
+    }
+    if haystack.is_ascii() {
+        if !needle_lower.is_ascii() {
+            return None;
+        }
+        return match_ascii_score(haystack.as_bytes(), needle_lower.as_bytes());
+    }
+    match_term(haystack, needle_lower).map(|matched| matched.score)
+}
+
+fn match_ascii_score(haystack: &[u8], needle: &[u8]) -> Option<u32> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut best = None;
+    for start in 0..=last_start {
+        if !haystack[start..start + needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+        {
+            continue;
+        }
+        let score = if start == 0 {
+            0
+        } else if !haystack[start - 1].is_ascii_alphanumeric() {
+            1
+        } else {
+            2
+        };
+        if score <= 1 {
+            return Some(score);
+        }
+        if best.is_none() {
+            best = Some(score);
+        }
+    }
+    if let Some(score) = best {
+        return Some(score);
+    }
+    let mut index = 0;
+    for byte in haystack {
+        if index < needle.len() && byte.eq_ignore_ascii_case(&needle[index]) {
+            index += 1;
+            if index == needle.len() {
+                return Some(3);
+            }
+        }
+    }
+    None
 }
 
 /// Substring first, then greedy subsequence. Score 0 prefix, 1 word boundary,

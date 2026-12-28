@@ -185,7 +185,7 @@ impl<'a> PreparedMigration<'a> {
         }
 
         let manifest = self.target_manifest_snapshot()?;
-        let encoded_manifest = encode_manifest_for_storage(&manifest, Some(&self.secrets))?;
+        let (encoded_manifest, _) = encode_manifest_for_storage(&manifest, Some(&self.secrets))?;
         self.require_source_unchanged(store).await?;
         let write = match client::put_manifest(
             store,

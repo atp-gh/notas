@@ -1,7 +1,6 @@
 //! Rebuildable SQLite search index: FTS5 with the trigram tokenizer (CJK and substring
 //! friendly) and a LIKE fallback for queries shorter than one trigram.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::types::Value;
@@ -10,14 +9,17 @@ use thiserror::Error;
 
 use crate::vault::{self, VaultError};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
 /// Populate the FTS index in one pass when creating a fresh index of at least this size.
 const BULK_FRESH_THRESHOLD: usize = 64;
-const INSERT_NOTE_SQL: &str = "INSERT INTO notes (path, title, size, mtime_ns, hash, content)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+const INSERT_NOTE_SQL: &str =
+    "INSERT INTO notes (path, title, path_lower, title_lower, size, mtime_ns, hash, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(path) DO UPDATE SET
                  title = excluded.title,
+                 path_lower = excluded.path_lower,
+                 title_lower = excluded.title_lower,
                  size = excluded.size,
                  mtime_ns = excluded.mtime_ns,
                  hash = excluded.hash,
@@ -104,7 +106,9 @@ impl Index {
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        // A larger page cache cuts pager churn while bulk-building the FTS index and running
+        // full-vault reconciliation scans.
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16384;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != SCHEMA_VERSION {
             // The index is always rebuildable, so a schema change resets it.
@@ -164,11 +168,11 @@ impl Index {
     /// read again unless `force` is set.
     pub fn sync_with_vault(&mut self, vault_root: &Path, force: bool) -> Result<IndexSyncReport> {
         let snapshot = vault::scan_vault(vault_root)?;
-        let existing: HashMap<String, ExistingNote> = {
+        let mut existing: Vec<(String, ExistingNote)> = {
             let mut stmt = self
                 .conn
                 .prepare("SELECT path, size, mtime_ns FROM notes")?;
-            let rows = stmt.query_map([], |row| {
+            let mapped = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     ExistingNote {
@@ -177,30 +181,40 @@ impl Index {
                     },
                 ))
             })?;
-            let mut map = HashMap::new();
-            for row in rows {
-                let (path, note) = row?;
-                map.insert(path, note);
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
             }
-            map
+            rows
         };
+        existing.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
         let mut report = IndexSyncReport::default();
         if existing.is_empty() && snapshot.notes.len() >= BULK_FRESH_THRESHOLD {
             return self.bulk_build_fresh(&snapshot.notes, report);
         }
-        let scanned_paths: std::collections::HashSet<&str> = snapshot
-            .notes
-            .iter()
-            .map(|note| note.rel_path.as_str())
-            .collect();
 
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
+            let mut existing_iter = existing.into_iter().peekable();
             for note in &snapshot.notes {
-                let previous = existing.get(&note.rel_path);
+                while existing_iter
+                    .peek()
+                    .is_some_and(|(path, _)| path.as_str() < note.rel_path.as_str())
+                {
+                    if let Some((path, _)) = existing_iter.next() {
+                        self.remove(&path)?;
+                        report.removed += 1;
+                    }
+                }
+                let previous = match existing_iter.peek() {
+                    Some((path, _)) if path == &note.rel_path => {
+                        existing_iter.next().map(|(_, existing)| existing)
+                    }
+                    _ => None,
+                };
                 let unchanged = !force
-                    && previous.is_some_and(|note_existing| {
+                    && previous.as_ref().is_some_and(|note_existing| {
                         note_existing.size == note.size && note_existing.mtime_ns == note.mtime_ns
                     });
                 if unchanged {
@@ -250,11 +264,9 @@ impl Index {
                     }
                 }
             }
-            for path in existing.keys() {
-                if !scanned_paths.contains(path.as_str()) {
-                    self.remove(path)?;
-                    report.removed += 1;
-                }
+            for (path, _) in existing_iter {
+                self.remove(&path)?;
+                report.removed += 1;
             }
             Ok(())
         })();
@@ -289,10 +301,14 @@ impl Index {
                         continue;
                     };
                     let title = vault::note_title(&note.rel_path);
+                    let path_lower = search_lowercase(&note.rel_path);
+                    let title_lower = search_lowercase(&title);
                     let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
                     insert.execute(params![
                         note.rel_path,
                         title,
+                        path_lower,
+                        title_lower,
                         note.size as i64,
                         note.mtime_ns as i64,
                         hash,
@@ -338,17 +354,40 @@ impl Index {
                 .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
                 .collect::<Vec<_>>()
                 .join(" AND ");
-            let mut stmt = self.conn.prepare(
+            // Ranking checks the pre-lowercased title/path columns with `instr` instead of
+            // `highlight()`, which has to tokenize and copy both columns for every match.
+            let title_any = terms
+                .iter()
+                .enumerate()
+                .map(|(index, _)| format!("instr(n.title_lower, ?{}) > 0", index + 2))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let path_any = terms
+                .iter()
+                .enumerate()
+                .map(|(index, _)| format!("instr(n.path_lower, ?{}) > 0", index + 2))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let sql = format!(
                 "SELECT n.path, n.title, n.content
                  FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid
                  WHERE notes_fts MATCH ?1
-                 ORDER BY
-                     (instr(highlight(notes_fts, 0, char(1), char(1)), char(1)) > 0) DESC,
-                     (instr(highlight(notes_fts, 1, char(1), char(1)), char(1)) > 0) DESC,
-                     bm25(notes_fts, 8.0, 2.0, 1.0)
-                 LIMIT ?2",
-            )?;
-            let mapped = stmt.query_map(params![expression, limit as i64], |row| {
+                 ORDER BY CASE
+                     WHEN {title_any} THEN 0
+                     WHEN {path_any} THEN 1
+                     ELSE 2
+                 END, bm25(notes_fts, 8.0, 2.0, 1.0)
+                 LIMIT ?{limit_param}",
+                limit_param = terms.len() + 2
+            );
+            let mut values = Vec::with_capacity(terms.len() + 2);
+            values.push(Value::Text(expression));
+            for term in &terms {
+                values.push(Value::Text(search_lowercase(term)));
+            }
+            values.push(Value::Integer(limit as i64));
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let mapped = stmt.query_map(params_from_iter(values.iter()), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -416,15 +455,14 @@ impl Index {
             })?;
             mapped.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
-            let pattern = format!("%{}%", escape_like(trimmed));
-            let prefix = format!("{}%", escape_like(trimmed));
-            let mut stmt = self.conn.prepare(
+            let lowered = search_lowercase(trimmed);
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT path, title FROM notes
-                 WHERE path LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
-                 ORDER BY CASE WHEN title LIKE ?2 ESCAPE '\\' THEN 0 ELSE 1 END, length(path)
-                 LIMIT ?3",
+                 WHERE instr(path_lower, ?1) > 0 OR instr(title_lower, ?1) > 0
+                 ORDER BY CASE WHEN instr(title_lower, ?1) = 1 THEN 0 ELSE 1 END, length(path)
+                 LIMIT ?2",
             )?;
-            let mapped = stmt.query_map(params![pattern, prefix, limit as i64], |row| {
+            let mapped = stmt.query_map(params![lowered, limit as i64], |row| {
                 Ok(QuickOpenHit {
                     path: row.get(0)?,
                     title: row.get(1)?,
@@ -598,6 +636,15 @@ fn make_snippet(content: &str, offset: usize) -> Option<String> {
     Some(snippet.trim().to_string())
 }
 
+/// Case-fold display text for the index's `title_lower` / `path_lower` ranking columns.
+fn search_lowercase(text: &str) -> String {
+    if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.chars().flat_map(char::to_lowercase).collect()
+    }
+}
+
 fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -640,9 +687,13 @@ fn write_note_row(
     size: u64,
     mtime_ns: u64,
 ) -> Result<()> {
+    let path_lower = search_lowercase(rel_path);
+    let title_lower = search_lowercase(title);
     conn.prepare_cached(INSERT_NOTE_SQL)?.execute(params![
         rel_path,
         title,
+        path_lower,
+        title_lower,
         size as i64,
         mtime_ns as i64,
         hash,
@@ -656,6 +707,8 @@ CREATE TABLE notes (
     id INTEGER PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
+    path_lower TEXT NOT NULL,
+    title_lower TEXT NOT NULL,
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     hash TEXT NOT NULL,
