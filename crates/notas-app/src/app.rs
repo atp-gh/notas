@@ -708,51 +708,6 @@ impl NotasApp {
         cx.notify();
     }
 
-    /// Turn configured sync on or off without discarding S3 settings.
-    pub(crate) fn set_sync_enabled(
-        &mut self,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.config.sync_enabled == enabled
-            || !self.config.s3.is_configured()
-            || self.restore_in_flight
-        {
-            cx.notify();
-            return;
-        }
-        if self
-            .encryption_panel
-            .read(cx)
-            .has_unfinished_committed_operation()
-        {
-            let panel = self.encryption_panel.clone();
-            panel.update(cx, |panel, cx| {
-                panel.set_error(
-                    crate::i18n::t("encryption.persistence_retry_change").to_string(),
-                    cx,
-                );
-            });
-            cx.notify();
-            return;
-        }
-        let previous = self.config.sync_enabled;
-        self.config.sync_enabled = enabled;
-        if let Err(error) = config::save_config(&self.paths, &self.config) {
-            self.config.sync_enabled = previous;
-            push_notice(
-                window,
-                cx,
-                NotificationType::Error,
-                format!("{} {}", crate::i18n::t("settings.save_failed"), error),
-            );
-            cx.notify();
-            return;
-        }
-        self.reconfigure_sync(window, cx);
-    }
-
     /// Open a vault directory. On error the previous vault (if any) stays untouched.
     pub(crate) fn open_vault(
         &mut self,

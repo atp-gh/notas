@@ -1056,91 +1056,6 @@ async fn settings_dialog_preserves_encryption_requirement_when_saving_s3_credent
 }
 
 #[gpui_kit::test]
-async fn status_bar_sync_switch_pauses_and_resumes_configured_sync(cx: &mut TestAppContext) {
-    let temp = tempfile::tempdir().unwrap();
-    let paths = paths_for(&temp);
-    let vault = temp.path().join("vault");
-    fs::create_dir_all(&vault).unwrap();
-    config::save_config(
-        &paths,
-        &Config {
-            vault: Some(vault.clone()),
-            s3: test_s3(),
-            sync_enabled: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    let (handle, app) = launch(cx, paths.clone()).await;
-    drain_sync_commands(cx, &app);
-
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("status-sync-enabled").is_some());
-        window.click("status-sync-enabled", cx);
-    })
-    .unwrap();
-    flush(cx);
-
-    app_read(cx, &app, |state| {
-        assert!(!state.config.sync_enabled);
-        assert!(!state.config.sync_active());
-        assert_eq!(state.sync_status, SyncStatus::Disabled);
-    });
-    assert!(!config::load_config(&paths).unwrap().sync_enabled);
-    let commands = drain_sync_commands(cx, &app);
-    assert_eq!(commands.len(), 1);
-    assert!(matches!(
-        &commands[0],
-        SyncCommand::Configure(context) if context.s3.is_none()
-    ));
-
-    cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| app.sync_now(window, cx));
-    })
-    .unwrap();
-    flush(cx);
-    assert!(drain_sync_commands(cx, &app).is_empty());
-    app_read(cx, &app, |state| {
-        assert_eq!(state.sync_status, SyncStatus::Disabled)
-    });
-
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("status-sync-enabled", cx);
-    })
-    .unwrap();
-    flush(cx);
-
-    let expected_vault = dunce::canonicalize(&vault).unwrap();
-    let expected_s3 = test_s3();
-    app_read(cx, &app, |state| {
-        assert!(state.config.sync_enabled);
-        assert!(state.config.sync_active());
-        assert!(matches!(
-            state.sync_status,
-            SyncStatus::Idle {
-                last_synced_at: None
-            }
-        ));
-    });
-    assert!(config::load_config(&paths).unwrap().sync_enabled);
-    let commands = drain_sync_commands(cx, &app);
-    assert_eq!(commands.len(), 1);
-    match &commands[0] {
-        SyncCommand::Configure(context) => {
-            assert_eq!(context.s3.as_ref(), Some(&expected_s3));
-            assert_eq!(
-                context.vault_root.as_deref(),
-                Some(expected_vault.as_path())
-            );
-        }
-        _ => panic!("expected a configure command"),
-    }
-}
-
-#[gpui_kit::test]
 async fn settings_sync_switch_persists_through_save(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let paths = paths_for(&temp);
@@ -1219,41 +1134,6 @@ async fn settings_sync_switch_persists_through_save(cx: &mut TestAppContext) {
         commands.as_slice(),
         [SyncCommand::Configure(context)] if context.s3.as_ref() == Some(&expected_s3)
     ));
-}
-
-#[gpui_kit::test]
-async fn status_bar_sync_switch_is_disabled_without_s3_configuration(cx: &mut TestAppContext) {
-    let temp = tempfile::tempdir().unwrap();
-    let paths = paths_for(&temp);
-    let vault = temp.path().join("vault");
-    fs::create_dir_all(&vault).unwrap();
-    config::save_config(
-        &paths,
-        &Config {
-            vault: Some(vault),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    let (handle, app) = launch(cx, paths.clone()).await;
-    drain_sync_commands(cx, &app);
-
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("status-sync-enabled").is_some());
-        window.click("status-sync-enabled", cx);
-    })
-    .unwrap();
-    flush(cx);
-
-    app_read(cx, &app, |state| {
-        assert!(!state.config.sync_enabled);
-        assert!(!state.config.sync_active());
-        assert_eq!(state.sync_status, SyncStatus::Disabled);
-    });
-    assert!(!config::load_config(&paths).unwrap().sync_enabled);
-    assert!(drain_sync_commands(cx, &app).is_empty());
 }
 
 #[gpui_kit::test]

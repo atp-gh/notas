@@ -16,7 +16,6 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewStyle};
 use gpui_kit::component::tree::tree;
 use gpui_kit::component::{
@@ -1560,40 +1559,11 @@ impl NotasApp {
         if let SyncStatus::Error { message } = &self.sync_status {
             sync_button = sync_button.tooltip(message.clone());
         }
-        let sync_configured = self.config.s3.is_configured();
-        let sync_busy = self.restore_in_flight
-            || self
-                .encryption_panel
-                .read(cx)
-                .has_unfinished_committed_operation();
-        let (sync_checked, sync_switch_disabled, sync_tooltip) = if !sync_configured {
-            (false, true, t("status.sync_configure_first"))
-        } else if sync_busy {
-            (self.config.sync_enabled, true, t("status.sync_switch_busy"))
-        } else if self.config.sync_enabled {
-            (true, false, t("status.sync_turn_off"))
-        } else {
-            (false, false, t("status.sync_turn_on"))
-        };
-        let sync_switch_app = cx.entity().downgrade();
-        let sync_switch = Switch::new("status-sync-enabled")
-            .small()
-            .checked(sync_checked)
-            .label(t("status.sync_toggle"))
-            .tooltip(sync_tooltip)
-            .disabled(sync_switch_disabled)
-            .on_change(move |checked, window, cx| {
-                let enabled = *checked;
-                let _ = sync_switch_app.update(cx, |app, cx| {
-                    app.set_sync_enabled(enabled, window, cx);
-                });
-            });
         let (line, column) = self.current_position(cx);
 
         let mut bar = StatusBar::new()
             .left(div().text_xs().child(save_label))
             .right(sync_button)
-            .right(sync_switch)
             .right(div().text_xs().child(format!(
                 "{} {}, Col {}",
                 t("status.position"),
