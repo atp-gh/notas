@@ -1,22 +1,24 @@
 {
   description = "Notas development environment";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+  };
 
   outputs =
-    { nixpkgs, ... }:
-    let
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-      ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-    in
     {
-      devShells = forAllSystems (
-        pkgs:
-        let
-          runtimeLibs = with pkgs; [
+      nixpkgs,
+      flake-utils,
+      ...
+    }:
+    flake-utils.lib.eachDefaultSystem (
+      system:
+      let
+        pkgs = import nixpkgs { inherit system; };
+        linuxLibs = pkgs.lib.optionals pkgs.stdenv.isLinux (
+          with pkgs;
+          [
             fontconfig
             freetype
             libGL
@@ -29,31 +31,45 @@
             libxrender
             vulkan-loader
             wayland
+          ]
+        );
+        runtimeLibs = pkgs.lib.makeLibraryPath linuxLibs;
+        glibcLib = "${pkgs.stdenv.cc.libc}/lib";
+        cargoRunnerEnv =
+          if pkgs.stdenv.hostPlatform.isAarch64 then
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER"
+          else
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER";
+        cargoRunner = pkgs.writeShellScript "notas-cargo-runner" ''
+          export LD_LIBRARY_PATH="${glibcLib}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/lib"
+          exec "$@"
+        '';
+      in
+      {
+        devShells.default = pkgs.mkShell {
+          name = "notas";
+
+          nativeBuildInputs = with pkgs; [
+            cargo
+            clippy
+            cmake
+            pkg-config
+            rust-analyzer
+            rustc
+            rustfmt
           ];
-        in
-        {
-          default = pkgs.mkShell {
-            name = "notas";
 
-            nativeBuildInputs = with pkgs; [
-              cargo
-              clippy
-              cmake
-              pkg-config
-              rust-analyzer
-              rustc
-              rustfmt
-            ];
+          buildInputs = linuxLibs;
 
-            buildInputs = runtimeLibs;
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
 
-            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-
-            shellHook = ''
-              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            '';
-          };
-        }
-      );
-    };
+          shellHook = ''
+            ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+              export LD_LIBRARY_PATH="${runtimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              export ${cargoRunnerEnv}="${cargoRunner}"
+            ''}export PATH="target/debug:$PATH"
+          '';
+        };
+      }
+    );
 }
